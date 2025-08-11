@@ -1,0 +1,440 @@
+"""
+Unified FastAPI Application for Data Analyst Agent
+Single endpoint that intelligently routes to appropriate modules
+"""
+
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from typing import List, Dict, Any, Optional, Union
+import pandas as pd
+import json
+import logging
+import tempfile
+import os
+from pathlib import Path
+from datetime import datetime
+import asyncio
+from io import StringIO, BytesIO
+import uuid
+from dotenv import load_dotenv
+import uvicorn
+
+# Load environment variables
+load_dotenv()
+
+# Import our modules
+from central_llm_orchestrator import LLMOrchestrator, AnalysisRequest
+from csv_analysis_module import CSVAnalysisModule
+from web_scraping_module import WebScrapingModule
+from database_module import DatabaseModule
+
+# Configure logging
+log_level = os.getenv('LOG_LEVEL', 'INFO').upper()
+logging.basicConfig(level=getattr(logging, log_level))
+logger = logging.getLogger(__name__)
+
+# Initialize FastAPI app
+app = FastAPI(
+    title="🤖 Data Analyst Agent API",
+    description="""
+    ## Advanced AI-Powered Data Analysis Platform
+    
+    A unified API endpoint that intelligently analyzes your data and questions to provide instant insights.
+    
+    ### 🎯 Single Endpoint Design:
+    - **`POST /api`** - Universal analysis endpoint
+    - Automatically detects data type and routes to appropriate module
+    - Returns answers as a simple list format
+    
+    ### 📊 Supported Data Sources:
+    - **CSV/Excel Files** - Business data analysis
+    - **Text Questions** - Web scraping and database queries
+    - **Mixed Input** - Questions + data files
+    
+    ### 🚀 Features:
+    - **AI-Powered Routing** - Gemini Flash determines which module to use
+    - **Business Intelligence** - Sales, Customer, Financial, HR analysis
+    - **Web Scraping** - Wikipedia and website data extraction
+    - **Database Queries** - DuckDB and S3 Parquet file analysis
+    - **Visualizations** - Charts and graphs with base64 encoding
+    
+    ### 📋 Response Format:
+    Simple list of answers: `["answer1", "answer2", "answer3"]`
+    """,
+    version=os.getenv('APP_VERSION', '1.0.0'),
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Initialize orchestrator with API key from environment
+orchestrator = LLMOrchestrator()
+
+# Setup Gemini API key from environment
+gemini_api_key = os.getenv('GEMINI_API_KEY')
+if gemini_api_key:
+    orchestrator.setup_gemini_api(gemini_api_key)
+    logger.info("✓ Gemini API configured from environment")
+else:
+    logger.warning("⚠ GEMINI_API_KEY not found in environment - AI features will be limited")
+
+# Pydantic models
+class HealthResponse(BaseModel):
+    status: str = Field(..., description="Service health status")
+    timestamp: datetime = Field(..., description="Current server timestamp")
+    version: str = Field(..., description="API version")
+    modules_loaded: Dict[str, bool] = Field(..., description="Status of analysis modules")
+
+class ApiResponse(BaseModel):
+    answers: List[str] = Field(..., description="List of answers to the questions")
+    metadata: Optional[Dict[str, Any]] = Field(None, description="Additional metadata about the analysis")
+
+class ErrorResponse(BaseModel):
+    error: str = Field(..., description="Error message")
+    timestamp: datetime = Field(default_factory=datetime.now, description="Error timestamp")
+
+@app.get("/", 
+         summary="Root endpoint", 
+         description="Welcome message and API overview")
+async def root():
+    """Root endpoint providing API overview."""
+    return {
+        "message": "🤖 Data Analyst Agent API",
+        "description": "Universal data analysis platform with single endpoint design",
+        "version": os.getenv('APP_VERSION', '1.0.0'),
+        "main_endpoint": "/api",
+        "documentation": "/docs",
+        "health_check": "/health",
+        "features": [
+            "Single unified endpoint",
+            "Intelligent module routing", 
+            "CSV/Excel analysis",
+            "Web scraping",
+            "Database queries",
+            "AI-enhanced insights"
+        ]
+    }
+
+@app.get("/health", 
+         response_model=HealthResponse,
+         summary="Health check endpoint",
+         description="Check API health and module status")
+async def health_check():
+    """Health check endpoint."""
+    try:
+        modules_status = {
+            "web_scraping_module": hasattr(orchestrator, 'web_scraping_module'),
+            "database_module": hasattr(orchestrator, 'database_module'),
+            "csv_analysis_module": hasattr(orchestrator, 'csv_analysis_module'),
+            "gemini_api_configured": orchestrator.gemini_api_key is not None
+        }
+        
+        return HealthResponse(
+            status="healthy",
+            timestamp=datetime.now(),
+            version=os.getenv('APP_VERSION', '1.0.0'),
+            modules_loaded=modules_status
+        )
+    except Exception as e:
+        logger.error(f"Health check failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Health check failed: {str(e)}")
+
+@app.post("/api",
+          response_model=ApiResponse,
+          summary="Universal Data Analysis Endpoint",
+          description="Single endpoint that handles all types of data analysis")
+async def analyze_data(
+    questions: Optional[str] = Form(None, description="Analysis questions (one per line or comma-separated)"),
+    questions_file: Optional[UploadFile] = File(None, description="Text file containing questions"),
+    data_file: Optional[UploadFile] = File(None, description="CSV/Excel file for analysis"),
+    include_metadata: Optional[bool] = Form(False, description="Include analysis metadata in response")
+):
+    """
+    Universal data analysis endpoint that:
+    1. Accepts questions as text or file
+    2. Accepts optional data files (CSV/Excel)
+    3. Automatically determines which module to use
+    4. Returns answers as a simple list
+    
+    **Input Scenarios:**
+    - Text questions only → Web scraping or database analysis
+    - Questions + CSV file → CSV business analysis
+    - Questions file only → Based on content analysis
+    - Questions file + CSV → Comprehensive analysis
+    
+    **Response Format:**
+    ```json
+    {
+        "answers": ["answer1", "answer2", "answer3"],
+        "metadata": {...} // Optional
+    }
+    ```
+    """
+    try:
+        start_time = datetime.now()
+        
+        # Step 1: Extract questions from input
+        question_list = []
+        
+        if questions:
+            # Parse questions from form field
+            if '\n' in questions:
+                question_list = [q.strip() for q in questions.split('\n') if q.strip()]
+            elif ',' in questions:
+                question_list = [q.strip() for q in questions.split(',') if q.strip()]
+            else:
+                question_list = [questions.strip()]
+        
+        if questions_file:
+            # Read questions from uploaded file
+            try:
+                questions_content = await questions_file.read()
+                questions_text = questions_content.decode('utf-8')
+                file_questions = [q.strip() for q in questions_text.split('\n') if q.strip()]
+                question_list.extend(file_questions)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Error reading questions file: {str(e)}")
+        
+        if not question_list:
+            raise HTTPException(status_code=400, detail="No questions provided. Please provide questions via 'questions' field or 'questions_file'.")
+        
+        logger.info(f"Received {len(question_list)} questions for analysis")
+        
+        # Step 2: Handle data file if provided
+        csv_data = None
+        temp_csv_path = None
+        
+        if data_file:
+            try:
+                # Validate file type
+                if not data_file.filename.lower().endswith(('.csv', '.xlsx', '.xls')):
+                    raise HTTPException(status_code=400, detail="Data file must be CSV or Excel format")
+                
+                # Save temporary file
+                temp_csv_path = f"temp_{uuid.uuid4()}_{data_file.filename}"
+                with open(temp_csv_path, "wb") as temp_file:
+                    content = await data_file.read()
+                    temp_file.write(content)
+                
+                # Load CSV data
+                if data_file.filename.lower().endswith('.csv'):
+                    csv_data = pd.read_csv(temp_csv_path)
+                else:
+                    csv_data = pd.read_excel(temp_csv_path)
+                
+                logger.info(f"Loaded data file with shape: {csv_data.shape}")
+                
+            except Exception as e:
+                if temp_csv_path and os.path.exists(temp_csv_path):
+                    os.remove(temp_csv_path)
+                raise HTTPException(status_code=400, detail=f"Error processing data file: {str(e)}")
+        
+        # Step 3: Intelligent module routing
+        try:
+            # Create analysis request
+            analysis_requests = orchestrator.determine_module_and_parse_questions(question_list)
+            
+            if not analysis_requests:
+                # Fallback: determine based on data presence
+                if csv_data is not None:
+                    analysis_requests = [AnalysisRequest(
+                        questions=question_list,
+                        module_type='csv',
+                        csv_data=csv_data
+                    )]
+                else:
+                    analysis_requests = [AnalysisRequest(
+                        questions=question_list,
+                        module_type='web_scraping'
+                    )]
+            
+            # Add CSV data to requests if available
+            if csv_data is not None:
+                for request in analysis_requests:
+                    if request.module_type == 'csv' or 'csv' in ' '.join(question_list).lower():
+                        request.csv_data = csv_data
+                        request.module_type = 'csv'
+            
+        except Exception as e:
+            logger.warning(f"AI routing failed: {str(e)}. Using fallback routing.")
+            # Fallback routing
+            if csv_data is not None:
+                analysis_requests = [AnalysisRequest(
+                    questions=question_list,
+                    module_type='csv',
+                    csv_data=csv_data
+                )]
+            else:
+                analysis_requests = [AnalysisRequest(
+                    questions=question_list,
+                    module_type='web_scraping'
+                )]
+        
+        # Step 4: Execute analysis
+        all_answers = []
+        metadata = {
+            "modules_used": [],
+            "questions_count": len(question_list),
+            "processing_time_seconds": 0,
+            "analysis_timestamp": start_time.isoformat()
+        }
+        
+        for request in analysis_requests:
+            try:
+                logger.info(f"Executing analysis with module: {request.module_type}")
+                results = orchestrator.execute_analysis(request)
+                
+                # Extract answers from results
+                answers = extract_answers_from_results(results, question_list)
+                all_answers.extend(answers)
+                
+                metadata["modules_used"].append(request.module_type)
+                
+            except Exception as e:
+                logger.error(f"Analysis execution failed: {str(e)}")
+                # Add error as answer
+                all_answers.append(f"Error analyzing question: {str(e)}")
+        
+        # Step 5: Clean up temporary files
+        if temp_csv_path and os.path.exists(temp_csv_path):
+            os.remove(temp_csv_path)
+        
+        # Step 6: Calculate processing time
+        end_time = datetime.now()
+        metadata["processing_time_seconds"] = (end_time - start_time).total_seconds()
+        
+        # Step 7: Prepare response
+        response = {"answers": all_answers}
+        if include_metadata:
+            response["metadata"] = metadata
+        
+        logger.info(f"Analysis completed. Returning {len(all_answers)} answers.")
+        return response
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error in analysis: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+
+def extract_answers_from_results(results: Dict[str, Any], questions: List[str]) -> List[str]:
+    """
+    Extract simple string answers from complex analysis results
+    
+    Args:
+        results: Analysis results from modules
+        questions: Original questions
+        
+    Returns:
+        List of string answers
+    """
+    answers = []
+    
+    try:
+        if isinstance(results, dict):
+            # Handle different result formats
+            if "results" in results and isinstance(results["results"], dict):
+                # Format: {"results": {"analysis_1": {"results": {...}}}}
+                for analysis_key, analysis_data in results["results"].items():
+                    if isinstance(analysis_data, dict) and "results" in analysis_data:
+                        module_results = analysis_data["results"]
+                        answers.extend(format_module_results(module_results))
+            elif any(key.startswith("analysis_") for key in results.keys()):
+                # Direct analysis results
+                for key, value in results.items():
+                    if key.startswith("analysis_"):
+                        if isinstance(value, dict) and "results" in value:
+                            answers.extend(format_module_results(value["results"]))
+            else:
+                # Direct results format
+                answers.extend(format_module_results(results))
+        
+        elif isinstance(results, list):
+            # Results already in list format
+            answers = [str(item) for item in results]
+        else:
+            # Single result
+            answers = [str(results)]
+        
+        # Ensure we have answers for all questions
+        while len(answers) < len(questions):
+            answers.append("No answer available for this question.")
+        
+        return answers[:len(questions)]  # Return same number as questions
+        
+    except Exception as e:
+        logger.error(f"Error extracting answers: {str(e)}")
+        return [f"Error processing results: {str(e)}"] * len(questions)
+
+def format_module_results(results: Dict[str, Any]) -> List[str]:
+    """Format module-specific results into string answers"""
+    answers = []
+    
+    for key, value in results.items():
+        if isinstance(value, str):
+            if value.startswith("data:image"):
+                answers.append("Chart generated (base64 encoded image)")
+            else:
+                answers.append(value)
+        elif isinstance(value, dict):
+            # Format dictionary as readable string
+            formatted_dict = json.dumps(value, indent=2)
+            answers.append(formatted_dict)
+        elif isinstance(value, list):
+            answers.append(str(value))
+        elif isinstance(value, (int, float)):
+            answers.append(str(value))
+        else:
+            answers.append(str(value))
+    
+    return answers
+
+# Error handlers
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=ErrorResponse(error=exc.detail).dict()
+    )
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request, exc):
+    logger.error(f"Unhandled exception: {str(exc)}")
+    return JSONResponse(
+        status_code=500,
+        content=ErrorResponse(error="Internal server error occurred").dict()
+    )
+
+def main():
+    """Main function to run the FastAPI server"""
+    host = os.getenv('HOST', 'localhost')
+    port = int(os.getenv('PORT', '8000'))
+    debug_mode = os.getenv('DEBUG', 'False').lower() == 'true'
+    
+    print("🤖 Starting Data Analyst Agent API Server")
+    print("=" * 50)
+    print(f"📊 Single Endpoint Design: POST /api")
+    print(f"📖 Documentation: http://{host}:{port}/docs")
+    print(f"🔍 API Explorer: http://{host}:{port}/redoc")
+    print("=" * 50)
+    
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=port,
+        reload=debug_mode,
+        log_level=log_level.lower()
+    )
+
+if __name__ == "__main__":
+    main()

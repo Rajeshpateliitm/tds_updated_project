@@ -417,8 +417,21 @@ class WebScrapingModule:
             year_col = self._find_column(clean_df.columns, ['Year', 'Release year'])
             title_col = self._find_column(clean_df.columns, ['Film', 'Title', 'Movie'])
             
-            if not all([revenue_col, rank_col, year_col, title_col]):
-                raise ValueError("Could not identify all required columns")
+            # Check if required columns exist
+            missing_cols = []
+            if not revenue_col:
+                missing_cols.append("revenue")
+            if not rank_col:
+                missing_cols.append("rank") 
+            if not year_col:
+                missing_cols.append("year")
+            if not title_col:
+                missing_cols.append("title")
+                
+            if missing_cols:
+                raise ValueError(f"Could not identify required columns: {', '.join(missing_cols)}")
+            
+            logger.info(f"Identified columns - Revenue: {revenue_col}, Rank: {rank_col}, Peak: {peak_col}, Year: {year_col}, Title: {title_col}")
             
             results = []
             

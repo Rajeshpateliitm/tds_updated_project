@@ -273,9 +273,13 @@ Response format (JSON):
                     "https://en.wikipedia.org/wiki/List_of_highest-grossing_films"
                 )
                 
-                if tables:
-                    df = tables[0]  # Use first table
-                    return self.web_scraping_module.process_web_scraping_analysis(df, request.questions)
+                if tables is not None and not tables.empty:
+                    results = self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
+                    # Convert list results to dict format
+                    if isinstance(results, list):
+                        return {"results": results}
+                    else:
+                        return results
             
             # For other web scraping requests, return template response
             return {
