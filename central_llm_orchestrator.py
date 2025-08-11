@@ -321,14 +321,28 @@ Questions:
         try:
             # If CSV data is provided
             if request.csv_data is not None:
-                return self.csv_analysis_module.process_csv_analysis(
+                results = self.csv_analysis_module.process_csv_analysis(
                     request.csv_data, request.questions
                 )
+                
+                # Wrap results in consistent format like other modules
+                return {
+                    "results": results,
+                    "module": "csv_analysis",
+                    "type": "business_analysis"
+                }
             
             # If CSV file path is provided
             if request.data_source and Path(request.data_source).exists():
                 csv_data = self.csv_analysis_module.load_and_validate_csv(request.data_source)
-                return self.csv_analysis_module.process_csv_analysis(csv_data, request.questions)
+                results = self.csv_analysis_module.process_csv_analysis(csv_data, request.questions)
+                
+                # Wrap results in consistent format
+                return {
+                    "results": results,
+                    "module": "csv_analysis", 
+                    "type": "business_analysis"
+                }
             
             # Return template response if no data provided
             return {

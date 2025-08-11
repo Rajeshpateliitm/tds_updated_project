@@ -211,8 +211,9 @@ async def analyze_data(
     try:
         start_time = datetime.now()
         
-        # Step 1: Extract questions from input
+        # Step 1: Extract questions from input and detect format
         question_list = []
+        is_structured_request = False
         
         if questions:
             # Parse questions from form field
@@ -229,43 +230,51 @@ async def analyze_data(
                 questions_content = await questions_file.read()
                 questions_text = questions_content.decode('utf-8')
                 
-                # Extract actual questions (lines that are numbered or contain question indicators)
-                raw_lines = [q.strip() for q in questions_text.split('\n') if q.strip()]
-                file_questions = []
-                current_question = ""
+                # Check if this is a structured JSON request
+                is_structured_request = detect_json_format_request(questions_text)
                 
-                for line in raw_lines:
-                    # Skip instruction lines, URLs, and non-question content
-                    if any(skip_word in line.lower() for skip_word in [
-                        'scrape the list', 'wikipedia', 'url:', 'http', 'answer the following',
-                        'respond with', 'json array', 'return as a base', 'data uri', 'string',
-                        'base-64 encoded', 'under 100,000 bytes', 'iVBORw0KG'
-                    ]):
-                        continue
+                if is_structured_request:
+                    # Handle as a single structured request
+                    logger.info("Detected structured JSON format request")
+                    question_list = [questions_text.strip()]  # Pass entire content as one question
+                else:
+                    # Extract individual questions (existing logic)
+                    raw_lines = [q.strip() for q in questions_text.split('\n') if q.strip()]
+                    file_questions = []
+                    current_question = ""
                     
-                    # Check if this is a numbered question start
-                    if re.match(r'^\d+\.', line):
-                        # Save previous question if exists
-                        if current_question.strip():
-                            file_questions.append(current_question.strip())
-                        # Start new question (remove number prefix)
-                        current_question = re.sub(r'^\d+\.\s*', '', line)
-                    else:
-                        # This might be a continuation of the previous question
-                        if current_question and len(line) > 10:  # Only append substantial continuations
-                            current_question += " " + line
-                
-                # Don't forget the last question
-                if current_question.strip():
-                    file_questions.append(current_question.strip())
-                
-                # Additional filtering for valid questions only
-                final_questions = []
-                for q in file_questions:
-                    if len(q) > 10 and (q.endswith('?') or 'draw' in q.lower() or 'plot' in q.lower()):
-                        final_questions.append(q)
-                
-                question_list.extend(final_questions)
+                    for line in raw_lines:
+                        # Skip instruction lines, URLs, and non-question content
+                        if any(skip_word in line.lower() for skip_word in [
+                            'scrape the list', 'wikipedia', 'url:', 'http', 'answer the following',
+                            'respond with', 'json array', 'return as a base', 'data uri', 'string',
+                            'base-64 encoded', 'under 100,000 bytes', 'iVBORw0KG'
+                        ]):
+                            continue
+                        
+                        # Check if this is a numbered question start
+                        if re.match(r'^\d+\.', line):
+                            # Save previous question if exists
+                            if current_question.strip():
+                                file_questions.append(current_question.strip())
+                            # Start new question (remove number prefix)
+                            current_question = re.sub(r'^\d+\.\s*', '', line)
+                        else:
+                            # This might be a continuation of the previous question
+                            if current_question and len(line) > 10:  # Only append substantial continuations
+                                current_question += " " + line
+                    
+                    # Don't forget the last question
+                    if current_question.strip():
+                        file_questions.append(current_question.strip())
+                    
+                    # Additional filtering for valid questions only
+                    final_questions = []
+                    for q in file_questions:
+                        if len(q) > 10 and (q.endswith('?') or 'draw' in q.lower() or 'plot' in q.lower()):
+                            final_questions.append(q)
+                    
+                    question_list.extend(final_questions)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Error reading questions file: {str(e)}")
         
@@ -360,9 +369,25 @@ async def analyze_data(
                 logger.info(f"Executing analysis with module: {request.module_type}")
                 results = orchestrator.execute_analysis(request)
                 
+                logger.info(f"MAIN DEBUG: Raw results from orchestrator: {results}")
+                logger.info(f"MAIN DEBUG: Results type: {type(results)}")
+                
                 # Extract answers from results
-                answers = extract_answers_from_results(results, question_list)
-                all_answers.extend(answers)
+                logger.info(f"MAIN DEBUG: Calling extract_answers_from_results with is_structured_request={is_structured_request}")
+                answers = extract_answers_from_results(results, question_list, is_structured_request)
+                logger.info(f"MAIN DEBUG: extract_answers_from_results returned: {answers}")
+                logger.info(f"MAIN DEBUG: Returned answers type: {type(answers)}")
+                
+                # Handle structured vs list answers differently
+                logger.info(f"MAIN DEBUG: is_structured_request={is_structured_request}, isinstance(answers, dict)={isinstance(answers, dict)}")
+                if is_structured_request and isinstance(answers, dict):
+                    # For structured requests, append the dictionary directly
+                    all_answers.append(answers)
+                    logger.info(f"MAIN DEBUG: Appended structured dictionary to all_answers")
+                else:
+                    # For list answers, extend as usual
+                    all_answers.extend(answers)
+                    logger.info(f"MAIN DEBUG: Extended list answers to all_answers")
                 
                 metadata["modules_used"].append(request.module_type)
                 
@@ -380,27 +405,37 @@ async def analyze_data(
         metadata["processing_time_seconds"] = (end_time - start_time).total_seconds()
         
         # Step 7: Prepare response with JSON-safe data
-        # Ensure all answers are JSON serializable
-        json_safe_answers = []
-        for answer in all_answers:
-            if isinstance(answer, (np.integer, np.int32, np.int64)):
-                json_safe_answers.append(int(answer))
-            elif isinstance(answer, (np.floating, np.float32, np.float64)):
-                json_safe_answers.append(float(answer))
-            elif isinstance(answer, np.ndarray):
-                json_safe_answers.append(answer.tolist())
-            else:
-                json_safe_answers.append(answer)
+        # Handle structured vs. list responses
+        logger.info(f"all_answers: {all_answers}")
+        logger.info(f"all_answers length: {len(all_answers)}")
+        logger.info(f"all_answers types: {[type(ans) for ans in all_answers]}")
         
-        # Return format based on whether metadata is requested
-        if include_metadata:
-            response_data = {"answers": json_safe_answers, "metadata": metadata}
+        if is_structured_request and len(all_answers) == 1 and isinstance(all_answers[0], dict):
+            # For structured JSON requests, return the dictionary directly
+            response_data = all_answers[0]
+            logger.info(f"Structured response: {response_data}")
         else:
-            # Return just the answers as a raw list (not wrapped in {"answers": ...})
-            response_data = json_safe_answers
+            logger.info(f"Taking list response path: is_structured_request={is_structured_request}, len={len(all_answers)}, first_type={type(all_answers[0]) if all_answers else 'empty'}")
+            # Ensure all answers are JSON serializable for list responses
+            json_safe_answers = []
+            for answer in all_answers:
+                if isinstance(answer, (np.integer, np.int32, np.int64)):
+                    json_safe_answers.append(int(answer))
+                elif isinstance(answer, (np.floating, np.float32, np.float64)):
+                    json_safe_answers.append(float(answer))
+                elif isinstance(answer, np.ndarray):
+                    json_safe_answers.append(answer.tolist())
+                else:
+                    json_safe_answers.append(answer)
+            
+            # Return format based on whether metadata is requested
+            if include_metadata:
+                response_data = {"answers": json_safe_answers, "metadata": metadata}
+            else:
+                # Return just the answers as a raw list (not wrapped in {"answers": ...})
+                response_data = json_safe_answers
         
-        logger.info(f"Analysis completed. Returning {len(json_safe_answers)} answers.")
-        logger.info(f"Answer types: {[type(ans).__name__ for ans in json_safe_answers]}")
+        logger.info(f"Analysis completed. Returning response of type: {type(response_data)}")
         
         # Use JSONResponse with custom encoder for better control
         return JSONResponse(
@@ -415,13 +450,14 @@ async def analyze_data(
         logger.error(f"Unexpected error in analysis: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
 
-def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any]:
+def extract_answers_from_results(results: Any, questions: List[str], is_structured_request: bool = False) -> List[Any]:
     """
     Extract answers from complex analysis results, preserving original types
     
     Args:
         results: Analysis results from modules (can be dict, list, or other)
         questions: Original questions
+        is_structured_request: Whether this is asking for a structured JSON response
         
     Returns:
         List of answers preserving original types (int, float, str, etc.)
@@ -430,6 +466,7 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
         logger.info(f"Processing results of type: {type(results)}")
         logger.info(f"Results content: {results}")
         logger.info(f"Number of questions: {len(questions)}")
+        logger.info(f"Is structured request: {is_structured_request}")
         
         if isinstance(results, list):
             logger.info(f"Processing list results with {len(results)} items")
@@ -443,11 +480,21 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
                     logger.info(f"Skipping metadata: {item}")
                     continue
                 
-                # Found the actual answer - return it immediately
+                # Found the actual answer
                 if isinstance(item, list):
-                    # This list IS the answer, return it directly
+                    # This list IS the answer
                     logger.info(f"Found complete answer list: {item}")
+                    if is_structured_request and len(item) == 1 and isinstance(item[0], dict):
+                        # For structured requests, return the dictionary directly
+                        return item[0]
                     return item  # Return as-is without any processing
+                elif isinstance(item, dict):
+                    # Dictionary result - for structured requests, this might be the answer
+                    logger.info(f"Found dictionary answer: {item}")
+                    if is_structured_request:
+                        return item  # Return the structured object directly
+                    else:
+                        return [item]  # Wrap in list for normal requests
                 else:
                     # Single item answer
                     logger.info(f"Found single answer: {item}")
@@ -465,7 +512,11 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
                 answer_data = results['results']
                 logger.info(f"Found 'results' key with data: {answer_data} (type: {type(answer_data)})")
                 
-                if isinstance(answer_data, list):
+                if isinstance(answer_data, dict) and is_structured_request:
+                    # For structured requests, return the dictionary directly
+                    logger.info(f"Returning structured dictionary: {answer_data}")
+                    return answer_data
+                elif isinstance(answer_data, list):
                     # This is the answer list - return it directly
                     logger.info(f"Returning answer list directly: {answer_data}")
                     return answer_data
@@ -473,11 +524,21 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
                     # Single result
                     return [answer_data]
             
+            # If it's already a structured response, return it as-is
+            if is_structured_request and not any(key in results for key in ['module', 'type', 'metadata']):
+                logger.info(f"EXTRACTION DEBUG: Structured request check: is_structured_request={is_structured_request}")
+                logger.info(f"EXTRACTION DEBUG: Metadata keys check: has_metadata_keys={any(key in results for key in ['module', 'type', 'metadata'])}")
+                logger.info(f"EXTRACTION DEBUG: Returning structured dictionary directly: {results}")
+                return results
+            
             # Fallback for other dictionary formats
+            logger.info(f"EXTRACTION DEBUG: Falling through to fallback logic. is_structured_request={is_structured_request}")
             answers = []
             for key, value in results.items():
                 if key not in ['module', 'type', 'metadata']:  # Skip metadata keys
+                    logger.info(f"EXTRACTION DEBUG: Adding value for key {key}: {value} (type: {type(value)})")
                     answers.append(value)
+            logger.info(f"EXTRACTION DEBUG: Fallback returning answers: {answers}")
             return answers
         else:
             # Single result
@@ -486,6 +547,43 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
     except Exception as e:
         logger.error(f"Error extracting answers: {str(e)}")
         return [f"Error processing results: {str(e)}"]
+
+def detect_json_format_request(questions_text: str) -> bool:
+    """
+    Detect if the questions text is asking for a structured JSON response
+    
+    Args:
+        questions_text: The full text from the questions file
+        
+    Returns:
+        bool: True if this appears to be a JSON format request
+    """
+    text_lower = questions_text.lower()
+    
+    # Strong indicators of JSON format request
+    json_indicators = [
+        'return a json object',
+        'return json object',
+        'json object with keys',
+        'return a json',
+        'return json',
+        'json response',
+        'json format'
+    ]
+    
+    # Check for JSON structure patterns
+    has_json_structure = (
+        '- `' in questions_text and '`: ' in questions_text  # Markdown key format like `total_sales`: number
+        or '"' in questions_text and '":' in questions_text  # JSON key format like "total_sales": number  
+    )
+    
+    # Check for key-value specifications
+    has_key_specs = bool(re.search(r'[`"][\w_]+[`"]:\s*(string|number|boolean|array|object)', questions_text, re.IGNORECASE))
+    
+    return (
+        any(indicator in text_lower for indicator in json_indicators) or
+        (has_json_structure and has_key_specs)
+    )
 
 def format_single_result(item: Any) -> Any:
     """Format a single result item, ensuring NumPy types are converted to Python types"""

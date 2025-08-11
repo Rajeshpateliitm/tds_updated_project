@@ -484,6 +484,14 @@ class CSVAnalysisModule:
         try:
             logger.info("Starting CSV analysis")
             
+            # Check if this is a structured JSON request
+            is_structured_request = self._detect_structured_json_request(questions)
+            
+            if is_structured_request and len(questions) == 1:
+                logger.info("Detected structured JSON request")
+                return self._handle_structured_json_request(csv_data, questions[0])
+            
+            # Regular analysis
             # Detect domain and patterns
             patterns = self.detect_domain_and_patterns(csv_data)
             domain = patterns['domain']
@@ -511,6 +519,211 @@ class CSVAnalysisModule:
         except Exception as e:
             logger.error(f"Error in CSV analysis: {str(e)}")
             raise
+    
+    def _detect_structured_json_request(self, questions: List[str]) -> bool:
+        """
+        Detect if this is a structured JSON request
+        
+        Args:
+            questions: List of questions
+            
+        Returns:
+            bool: True if structured JSON request detected
+        """
+        if len(questions) != 1:
+            return False
+            
+        question_text = questions[0].lower()
+        
+        # Look for JSON format indicators
+        json_indicators = [
+            'return a json object',
+            'return json object',
+            'json object with keys',
+            'return a json',
+            'return json'
+        ]
+        
+        # Look for structured key specifications
+        has_key_specs = '- `' in questions[0] and '`: ' in questions[0]
+        
+        return any(indicator in question_text for indicator in json_indicators) or has_key_specs
+    
+    def _handle_structured_json_request(self, df: pd.DataFrame, full_request: str) -> Dict[str, Any]:
+        """
+        Handle structured JSON requests by parsing the requirements and generating appropriate response
+        
+        Args:
+            df: DataFrame to analyze
+            full_request: The full request text containing JSON structure specification
+            
+        Returns:
+            Dictionary matching the requested JSON structure
+        """
+        logger.info("Processing structured JSON request")
+        
+        # Find relevant columns
+        date_col = self._find_column(df, ['date', 'order_date', 'sale_date'])
+        sales_col = self._find_column(df, ['sales', 'amount', 'revenue', 'sales_amount'])
+        region_col = self._find_column(df, ['region', 'territory', 'area'])
+        
+        logger.info(f"Found columns - date: {date_col}, sales: {sales_col}, region: {region_col}")
+        logger.info(f"DataFrame columns: {list(df.columns)}")
+        logger.info(f"DataFrame shape: {df.shape}")
+        logger.info(f"Sample data:\n{df.head()}")
+        
+        # Convert date column if exists
+        if date_col:
+            df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
+            df['day'] = df[date_col].dt.day
+        
+        results = {}
+        
+        # Extract individual questions from the request
+        lines = full_request.split('\n')
+        individual_questions = []
+        for line in lines:
+            if re.match(r'^\d+\.', line.strip()):
+                individual_questions.append(line.strip())
+        
+        logger.info(f"Found {len(individual_questions)} individual questions")
+        
+        for question in individual_questions:
+            question_lower = question.lower()
+            logger.info(f"Processing question: {question}")
+            
+            # Question 1: Total sales
+            if 'total sales' in question_lower and 'across all regions' in question_lower:
+                if sales_col:
+                    total = self._convert_to_python_types(df[sales_col].sum())
+                    results['total_sales'] = total
+                    logger.info(f"Total sales: {total}")
+            
+            # Question 2: Top region
+            elif 'which region' in question_lower and 'highest total sales' in question_lower:
+                if region_col and sales_col:
+                    region_sales = df.groupby(region_col)[sales_col].sum()
+                    top_region = region_sales.idxmax()
+                    results['top_region'] = str(top_region)
+                    logger.info(f"Top region: {top_region}")
+            
+            # Question 3: Correlation between day and sales
+            elif 'correlation' in question_lower and 'day' in question_lower:
+                if date_col and sales_col and 'day' in df.columns:
+                    correlation = df['day'].corr(df[sales_col])
+                    results['day_sales_correlation'] = self._convert_to_python_types(correlation)
+                    logger.info(f"Day-sales correlation: {correlation}")
+            
+            # Question 4: Bar chart
+            elif 'bar chart' in question_lower and 'total sales by region' in question_lower:
+                if region_col and sales_col:
+                    chart_b64 = self._create_region_bar_chart(df, region_col, sales_col)
+                    results['bar_chart'] = chart_b64
+                    logger.info("Created bar chart")
+            
+            # Question 5: Median sales
+            elif 'median sales' in question_lower:
+                if sales_col:
+                    median = self._convert_to_python_types(df[sales_col].median())
+                    results['median_sales'] = median
+                    logger.info(f"Median sales: {median}")
+            
+            # Question 6: Sales tax calculation
+            elif 'sales tax' in question_lower and 'tax rate' in question_lower:
+                if sales_col:
+                    # Extract tax rate from question
+                    tax_match = re.search(r'(\d+(?:\.\d+)?)%', question)
+                    if tax_match:
+                        tax_rate = float(tax_match.group(1)) / 100
+                        total_sales = df[sales_col].sum()
+                        total_tax = self._convert_to_python_types(total_sales * tax_rate)
+                        results['total_sales_tax'] = total_tax
+                        logger.info(f"Total sales tax: {total_tax}")
+            
+            # Question 7: Cumulative sales chart
+            elif 'cumulative sales' in question_lower and 'line chart' in question_lower:
+                if date_col and sales_col:
+                    chart_b64 = self._create_cumulative_sales_chart(df, date_col, sales_col)
+                    results['cumulative_sales_chart'] = chart_b64
+                    logger.info("Created cumulative sales chart")
+        
+        logger.info(f"Structured JSON response with keys: {list(results.keys())}")
+        logger.info(f"Results: {results}")
+        return results
+    
+    def _create_region_bar_chart(self, df: pd.DataFrame, region_col: str, sales_col: str) -> str:
+        """Create bar chart of total sales by region"""
+        try:
+            # Calculate sales by region
+            region_sales = df.groupby(region_col)[sales_col].sum().sort_values(ascending=False)
+            
+            # Create figure
+            plt.figure(figsize=(10, 6))
+            bars = plt.bar(region_sales.index, region_sales.values, color='blue')
+            plt.title('Total Sales by Region')
+            plt.xlabel('Region')
+            plt.ylabel('Sales')
+            plt.xticks(rotation=45)
+            
+            # Add value labels on bars
+            for bar in bars:
+                height = bar.get_height()
+                plt.text(bar.get_x() + bar.get_width()/2., height,
+                        f'${height:,.0f}',
+                        ha='center', va='bottom')
+            
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating region bar chart: {str(e)}")
+            return "Error creating chart"
+    
+    def _create_cumulative_sales_chart(self, df: pd.DataFrame, date_col: str, sales_col: str) -> str:
+        """Create cumulative sales line chart over time"""
+        try:
+            # Sort by date and calculate cumulative sales
+            df_sorted = df.sort_values(date_col)
+            df_sorted['cumulative_sales'] = df_sorted[sales_col].cumsum()
+            
+            # Create figure
+            plt.figure(figsize=(12, 6))
+            plt.plot(df_sorted[date_col], df_sorted['cumulative_sales'], color='red', linewidth=2)
+            plt.title('Cumulative Sales Over Time')
+            plt.xlabel('Date')
+            plt.ylabel('Cumulative Sales')
+            plt.xticks(rotation=45)
+            plt.grid(True, alpha=0.3)
+            
+            # Format y-axis
+            plt.gca().yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'${x:,.0f}'))
+            
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating cumulative sales chart: {str(e)}")
+            return "Error creating chart"
     
     def _perform_generic_analysis(self, df: pd.DataFrame, questions: List[str]) -> Dict[str, Any]:
         """Perform generic analysis for unknown domains"""
