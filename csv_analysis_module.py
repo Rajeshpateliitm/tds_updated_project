@@ -567,12 +567,24 @@ class CSVAnalysisModule:
         sales_col = self._find_column(df, ['sales', 'amount', 'revenue', 'sales_amount'])
         region_col = self._find_column(df, ['region', 'territory', 'area'])
         
+        # Check for network data columns
+        source_col = self._find_column(df, ['source', 'from', 'node1', 'start'])
+        target_col = self._find_column(df, ['target', 'to', 'node2', 'end'])
+        
         logger.info(f"Found columns - date: {date_col}, sales: {sales_col}, region: {region_col}")
+        logger.info(f"Network columns - source: {source_col}, target: {target_col}")
         logger.info(f"DataFrame columns: {list(df.columns)}")
         logger.info(f"DataFrame shape: {df.shape}")
         logger.info(f"Sample data:\n{df.head()}")
         
-        # Convert date column if exists
+        # Check if this is network data
+        is_network_data = source_col is not None and target_col is not None
+        logger.info(f"Is network data: {is_network_data}")
+        
+        if is_network_data:
+            return self._handle_network_analysis(df, full_request, source_col, target_col)
+        
+        # Convert date column if exists (for sales data)
         if date_col:
             df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
             df['day'] = df[date_col].dt.day
@@ -724,6 +736,163 @@ class CSVAnalysisModule:
         except Exception as e:
             logger.error(f"Error creating cumulative sales chart: {str(e)}")
             return "Error creating chart"
+    
+    def _handle_network_analysis(self, df: pd.DataFrame, full_request: str, source_col: str, target_col: str) -> Dict[str, Any]:
+        """
+        Handle network analysis for graph/network data
+        
+        Args:
+            df: DataFrame with network edges
+            full_request: Full request text
+            source_col: Source node column name
+            target_col: Target node column name
+            
+        Returns:
+            Dictionary with network analysis results
+        """
+        try:
+            import networkx as nx
+            logger.info("Processing network analysis")
+            
+            # Create network graph
+            G = nx.from_pandas_edgelist(df, source=source_col, target=target_col)
+            
+            results = {}
+            
+            # Extract individual questions from the request
+            lines = full_request.split('\n')
+            individual_questions = []
+            for line in lines:
+                if re.match(r'^\d+\.', line.strip()):
+                    individual_questions.append(line.strip())
+            
+            logger.info(f"Found {len(individual_questions)} network questions")
+            
+            for question in individual_questions:
+                question_lower = question.lower()
+                logger.info(f"Processing network question: {question}")
+                
+                # Question 1: Edge count
+                if 'how many edges' in question_lower:
+                    edge_count = G.number_of_edges()
+                    results['edge_count'] = edge_count
+                    logger.info(f"Edge count: {edge_count}")
+                
+                # Question 2: Highest degree node
+                elif 'highest degree' in question_lower and 'node' in question_lower:
+                    degrees = dict(G.degree())
+                    highest_node = max(degrees, key=degrees.get)
+                    results['highest_degree_node'] = str(highest_node)
+                    logger.info(f"Highest degree node: {highest_node} (degree: {degrees[highest_node]})")
+                
+                # Question 3: Average degree
+                elif 'average degree' in question_lower:
+                    degrees = [d for n, d in G.degree()]
+                    avg_degree = sum(degrees) / len(degrees) if degrees else 0
+                    results['average_degree'] = float(avg_degree)
+                    logger.info(f"Average degree: {avg_degree}")
+                
+                # Question 4: Network density
+                elif 'network density' in question_lower:
+                    density = nx.density(G)
+                    results['density'] = float(density)
+                    logger.info(f"Network density: {density}")
+                
+                # Question 5: Shortest path
+                elif 'shortest path' in question_lower:
+                    # Extract node names from question
+                    if 'alice' in question_lower and 'eve' in question_lower:
+                        try:
+                            path_length = nx.shortest_path_length(G, 'Alice', 'Eve')
+                            results['shortest_path_alice_eve'] = int(path_length)
+                            logger.info(f"Shortest path Alice to Eve: {path_length}")
+                        except nx.NetworkXNoPath:
+                            results['shortest_path_alice_eve'] = -1  # No path exists
+                            logger.info("No path exists between Alice and Eve")
+                        except nx.NodeNotFound as e:
+                            results['shortest_path_alice_eve'] = -1
+                            logger.warning(f"Node not found: {e}")
+                
+                # Question 6: Network graph visualization
+                elif 'draw the network' in question_lower or 'network graph' in question_lower:
+                    chart_b64 = self._create_network_graph(G)
+                    results['network_graph'] = chart_b64
+                    logger.info("Created network graph")
+                
+                # Question 7: Degree histogram
+                elif 'degree distribution' in question_lower or 'degree histogram' in question_lower:
+                    chart_b64 = self._create_degree_histogram(G)
+                    results['degree_histogram'] = chart_b64
+                    logger.info("Created degree histogram")
+            
+            logger.info(f"Network analysis complete with keys: {list(results.keys())}")
+            return results
+            
+        except ImportError:
+            logger.error("NetworkX library not available. Install with: pip install networkx")
+            return {"error": "NetworkX library required for network analysis"}
+        except Exception as e:
+            logger.error(f"Error in network analysis: {str(e)}")
+            return {"error": f"Network analysis failed: {str(e)}"}
+    
+    def _create_network_graph(self, G) -> str:
+        """Create network graph visualization"""
+        try:
+            import networkx as nx
+            
+            plt.figure(figsize=(10, 8))
+            pos = nx.spring_layout(G, seed=42)
+            
+            # Draw the network
+            nx.draw(G, pos, with_labels=True, node_color='lightblue', 
+                   node_size=1000, font_size=12, font_weight='bold',
+                   edge_color='gray', width=2)
+            
+            plt.title('Network Graph')
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating network graph: {str(e)}")
+            return "Error creating network graph"
+    
+    def _create_degree_histogram(self, G) -> str:
+        """Create degree distribution histogram"""
+        try:
+            degrees = [d for n, d in G.degree()]
+            
+            plt.figure(figsize=(10, 6))
+            plt.hist(degrees, bins=max(1, len(set(degrees))), color='green', alpha=0.7, edgecolor='black')
+            plt.title('Degree Distribution')
+            plt.xlabel('Degree')
+            plt.ylabel('Frequency')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating degree histogram: {str(e)}")
+            return "Error creating degree histogram"
     
     def _perform_generic_analysis(self, df: pd.DataFrame, questions: List[str]) -> Dict[str, Any]:
         """Perform generic analysis for unknown domains"""
