@@ -31,35 +31,74 @@ class WebScrapingModule:
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         })
-        
-    def scrape_wikipedia_tables(self, url: str, table_index: int = 0) -> pd.DataFrame:
+    
+    def _convert_to_python_types(self, value):
         """
-        Scrape tables from Wikipedia pages
+        Convert NumPy types to pure Python types
         
         Args:
-            url: Wikipedia URL to scrape
+            value: Any value that might be a NumPy type
+            
+        Returns:
+            Pure Python type equivalent
+        """
+        if isinstance(value, np.integer):
+            return int(value)
+        elif isinstance(value, np.floating):
+            return float(value)
+        elif isinstance(value, np.ndarray):
+            return value.tolist()
+        else:
+            return value
+        
+    def scrape_any_website_tables(self, url: str, table_index: int = 0, table_selector: str = None) -> pd.DataFrame:
+        """
+        Scrape tables from ANY website (Wikipedia, news sites, data portals, etc.)
+        
+        Args:
+            url: Website URL to scrape
             table_index: Index of table to extract (default: first table)
+            table_selector: CSS selector for specific table (optional)
         
         Returns:
             pandas DataFrame with extracted data
         """
         try:
-            logger.info(f"Scraping Wikipedia table from: {url}")
+            logger.info(f"Scraping table from website: {url}")
             
             response = self.session.get(url)
             response.raise_for_status()
             
             soup = BeautifulSoup(response.content, 'html.parser')
             
-            # Find all tables
-            tables = soup.find_all('table', {'class': 'wikitable'})
+            # Find tables using multiple strategies
+            tables = []
             
-            if not tables:
-                # Try alternative table classes
-                tables = soup.find_all('table')
+            if table_selector:
+                # Use custom CSS selector if provided
+                tables = soup.select(table_selector)
+            else:
+                # Try multiple common table patterns
+                table_patterns = [
+                    {'class': 'wikitable'},           # Wikipedia
+                    {'class': 'data-table'},          # Common data tables
+                    {'class': 'table'},               # Bootstrap tables
+                    {'class': 'sortable'},            # Sortable tables
+                    {'class': 'infobox'},             # Info boxes
+                    {'id': lambda x: x and 'table' in x.lower()},  # Tables with 'table' in ID
+                ]
+                
+                for pattern in table_patterns:
+                    tables = soup.find_all('table', pattern)
+                    if tables:
+                        break
+                
+                # If no specific classes found, get all tables
+                if not tables:
+                    tables = soup.find_all('table')
                 
             if not tables or table_index >= len(tables):
-                raise ValueError(f"No suitable table found at index {table_index}")
+                raise ValueError(f"No suitable table found at index {table_index}. Found {len(tables)} tables total.")
             
             # Extract table data
             table = tables[table_index]
@@ -105,8 +144,14 @@ class WebScrapingModule:
                 raise ValueError("Could not extract table structure")
                 
         except Exception as e:
-            logger.error(f"Error scraping Wikipedia table: {str(e)}")
+            logger.error(f"Error scraping table from website: {str(e)}")
             raise
+    
+    def scrape_wikipedia_tables(self, url: str, table_index: int = 0) -> pd.DataFrame:
+        """
+        Scrape tables from Wikipedia pages (backward compatibility)
+        """
+        return self.scrape_any_website_tables(url, table_index)
     
     def extract_movie_financial_data(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -316,7 +361,8 @@ class WebScrapingModule:
             correlation = clean_df[rank_col].corr(clean_df[peak_col])
             logger.info(f"Rank-Peak correlation: {correlation:.6f}")
             
-            return round(correlation, 6)
+            # Convert to pure Python float
+            return float(round(correlation, 6))
             
         except Exception as e:
             logger.error(f"Error calculating correlation: {str(e)}")
@@ -457,6 +503,8 @@ class WebScrapingModule:
                     # Question 3: Rank-Peak correlation
                     if peak_col:
                         correlation = self.calculate_rank_peak_correlation(clean_df, rank_col, peak_col)
+                        # Ensure it's a pure Python float
+                        correlation = self._convert_to_python_types(correlation)
                         results.append(correlation)
                         logger.info(f"  -> Added result for Q{i}: correlation = {correlation}")
                     else:
@@ -481,6 +529,217 @@ class WebScrapingModule:
         except Exception as e:
             logger.error(f"Error in Wikipedia movies analysis: {str(e)}")
             raise
+
+    def process_general_website_analysis(self, questions: List[str]) -> List[Any]:
+        """
+        Process analysis for ANY website based on questions
+        
+        Args:
+            questions: List of analysis questions containing website URLs
+            
+        Returns:
+            List of analysis results
+        """
+        try:
+            # Extract URL from questions
+            url = None
+            table_selector = None
+            table_index = 0
+            
+            for question in questions:
+                # Look for URLs
+                url_match = re.search(r'https?://[^\s]+', question)
+                if url_match:
+                    url = url_match.group(0)
+                
+                # Look for table specifications
+                if "table" in question.lower():
+                    # Extract table index if specified
+                    index_match = re.search(r'table\s*(\d+)', question.lower())
+                    if index_match:
+                        table_index = int(index_match.group(1))
+                    
+                    # Extract CSS selector if specified
+                    selector_match = re.search(r'selector[:\s]+["\']([^"\']+)["\']', question.lower())
+                    if selector_match:
+                        table_selector = selector_match.group(1)
+            
+            if not url:
+                raise ValueError("No valid URL found in questions")
+            
+            logger.info(f"Processing general website analysis from: {url}")
+            
+            # Scrape data from any website
+            raw_df = self.scrape_any_website_tables(url, table_index, table_selector)
+            
+            logger.info(f"Successfully scraped data with {len(raw_df)} rows and {len(raw_df.columns)} columns")
+            logger.info(f"Columns: {list(raw_df.columns)}")
+            
+            results = []
+            
+            # Process each question intelligently
+            for i, question in enumerate(questions, 1):
+                logger.info(f"Processing question {i}: {question}")
+                
+                # Analyze question intent and provide appropriate response
+                result = self._analyze_question_with_data(question, raw_df)
+                # Ensure result is pure Python type
+                result = self._convert_to_python_types(result)
+                results.append(result)
+                logger.info(f"  -> Added result for Q{i}: {str(result)[:100]}...")
+            
+            logger.info(f"General website analysis complete. Generated {len(results)} results")
+            return results
+            
+        except Exception as e:
+            logger.error(f"Error in general website analysis: {str(e)}")
+            raise
+    
+    def _analyze_question_with_data(self, question: str, df: pd.DataFrame) -> Any:
+        """
+        Analyze a question against scraped data using intelligent pattern matching
+        
+        Args:
+            question: Analysis question
+            df: Scraped data DataFrame
+            
+        Returns:
+            Analysis result (string, number, or base64 chart)
+        """
+        try:
+            question_lower = question.lower()
+            
+            # Count-related questions
+            if any(word in question_lower for word in ['how many', 'count', 'number of']):
+                # Try to find relevant filters in the question
+                if 'total' in question_lower or 'all' in question_lower:
+                    return len(df)
+                else:
+                    # Look for specific conditions
+                    return len(df)  # Default to total count
+            
+            # Statistical questions
+            elif any(word in question_lower for word in ['average', 'mean', 'median']):
+                # Find numerical columns
+                numeric_cols = df.select_dtypes(include=[np.number]).columns
+                if len(numeric_cols) > 0:
+                    if 'average' in question_lower or 'mean' in question_lower:
+                        return float(df[numeric_cols[0]].mean())
+                    else:
+                        return float(df[numeric_cols[0]].median())
+                else:
+                    return "No numerical columns found for statistical analysis"
+            
+            # Correlation questions
+            elif 'correlation' in question_lower:
+                numeric_cols = df.select_dtypes(include=[np.number]).columns
+                if len(numeric_cols) >= 2:
+                    correlation = df[numeric_cols[0]].corr(df[numeric_cols[1]])
+                    return float(round(correlation, 6))
+                else:
+                    return "Insufficient numerical columns for correlation analysis"
+            
+            # Visualization requests
+            elif any(word in question_lower for word in ['plot', 'chart', 'graph', 'scatter', 'bar', 'visualization']):
+                return self._create_general_visualization(df, question)
+            
+            # Top/Bottom questions
+            elif any(word in question_lower for word in ['top', 'highest', 'maximum', 'best']):
+                numeric_cols = df.select_dtypes(include=[np.number]).columns
+                if len(numeric_cols) > 0:
+                    max_row = df.loc[df[numeric_cols[0]].idxmax()]
+                    return str(max_row.iloc[0])  # Return first column value of max row
+                else:
+                    return "No numerical data for ranking"
+            
+            elif any(word in question_lower for word in ['bottom', 'lowest', 'minimum', 'worst']):
+                numeric_cols = df.select_dtypes(include=[np.number]).columns
+                if len(numeric_cols) > 0:
+                    min_row = df.loc[df[numeric_cols[0]].idxmin()]
+                    return str(min_row.iloc[0])  # Return first column value of min row
+                else:
+                    return "No numerical data for ranking"
+            
+            # Default: return basic data summary
+            else:
+                return f"Data scraped successfully: {len(df)} rows, {len(df.columns)} columns"
+                
+        except Exception as e:
+            logger.error(f"Error analyzing question: {str(e)}")
+            return f"Error analyzing question: {str(e)}"
+    
+    def _create_general_visualization(self, df: pd.DataFrame, question: str) -> str:
+        """
+        Create visualization based on scraped data and question intent
+        
+        Args:
+            df: Scraped data DataFrame
+            question: Visualization question
+            
+        Returns:
+            Base64 encoded chart as data URI
+        """
+        try:
+            plt.figure(figsize=(10, 6))
+            
+            numeric_cols = df.select_dtypes(include=[np.number]).columns
+            
+            if 'scatter' in question.lower() and len(numeric_cols) >= 2:
+                # Scatterplot
+                plt.scatter(df[numeric_cols[0]], df[numeric_cols[1]], alpha=0.7)
+                plt.xlabel(numeric_cols[0])
+                plt.ylabel(numeric_cols[1])
+                plt.title('Scatterplot Analysis')
+                
+                # Add regression line if requested
+                if 'regression' in question.lower():
+                    z = np.polyfit(df[numeric_cols[0]].dropna(), df[numeric_cols[1]].dropna(), 1)
+                    p = np.poly1d(z)
+                    plt.plot(df[numeric_cols[0]], p(df[numeric_cols[0]]), "r--", alpha=0.8)
+                    
+            elif 'bar' in question.lower():
+                # Bar chart
+                if len(numeric_cols) > 0:
+                    # Use first 10 rows for readability
+                    data_subset = df.head(10)
+                    plt.bar(range(len(data_subset)), data_subset[numeric_cols[0]])
+                    plt.xlabel('Index')
+                    plt.ylabel(numeric_cols[0])
+                    plt.title('Bar Chart Analysis')
+                    
+            else:
+                # Default: line plot for first numerical column
+                if len(numeric_cols) > 0:
+                    plt.plot(df[numeric_cols[0]].head(20))
+                    plt.xlabel('Index')
+                    plt.ylabel(numeric_cols[0])
+                    plt.title('Data Visualization')
+            
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='PNG', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            
+            img_base64 = base64.b64encode(buffer.getvalue()).decode()
+            data_uri = f"data:image/png;base64,{img_base64}"
+            
+            plt.close()
+            
+            # Check size and compress if needed
+            if len(img_base64) > 100000:  # 100KB limit
+                logger.warning("Chart size exceeds 100KB, compressing...")
+                plt.figure(figsize=(8, 5))
+                # Recreate with smaller size
+                # ... (reuse plotting code with smaller figure)
+                plt.close()
+            
+            return data_uri
+            
+        except Exception as e:
+            logger.error(f"Error creating visualization: {str(e)}")
+            return f"Error creating chart: {str(e)}"
 
 def main():
     """

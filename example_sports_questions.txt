@@ -1,0 +1,6 @@
+Extract data from sports website: https://en.wikipedia.org/wiki/List_of_FIFA_World_Cup_finals
+
+1. How many World Cups were held before 1970?
+2. Which country has won the most World Cups?
+3. What is the average attendance across all finals?
+4. Create a timeline showing World Cup winners by decade

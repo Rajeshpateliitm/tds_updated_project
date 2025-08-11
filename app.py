@@ -26,6 +26,21 @@ import uvicorn
 # Load environment variables
 load_dotenv()
 
+# Custom JSON encoder for NumPy types
+class NumpyEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, np.integer):
+            return int(obj)
+        elif isinstance(obj, np.floating):
+            return float(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        elif isinstance(obj, pd.Timestamp):
+            return obj.isoformat()
+        elif isinstance(obj, datetime):
+            return obj.isoformat()
+        return super(NumpyEncoder, self).default(obj)
+
 # Import our modules
 from central_llm_orchestrator import LLMOrchestrator, AnalysisRequest
 from csv_analysis_module import CSVAnalysisModule
@@ -98,8 +113,15 @@ class HealthResponse(BaseModel):
     modules_loaded: Dict[str, bool] = Field(..., description="Status of analysis modules")
 
 class ApiResponse(BaseModel):
-    answers: List[str] = Field(..., description="List of answers to the questions")
+    answers: List[Any] = Field(..., description="List of answers to the questions")
     metadata: Optional[Dict[str, Any]] = Field(None, description="Additional metadata about the analysis")
+    
+    class Config:
+        json_encoders = {
+            np.integer: lambda v: int(v),
+            np.floating: lambda v: float(v),
+            np.ndarray: lambda v: v.tolist(),
+        }
 
 class ErrorResponse(BaseModel):
     error: str = Field(..., description="Error message")
@@ -353,12 +375,25 @@ async def analyze_data(
         end_time = datetime.now()
         metadata["processing_time_seconds"] = (end_time - start_time).total_seconds()
         
-        # Step 7: Prepare response
-        response = {"answers": all_answers}
+        # Step 7: Prepare response with JSON-safe data
+        # Ensure all answers are JSON serializable
+        json_safe_answers = []
+        for answer in all_answers:
+            if isinstance(answer, (np.integer, np.int32, np.int64)):
+                json_safe_answers.append(int(answer))
+            elif isinstance(answer, (np.floating, np.float32, np.float64)):
+                json_safe_answers.append(float(answer))
+            elif isinstance(answer, np.ndarray):
+                json_safe_answers.append(answer.tolist())
+            else:
+                json_safe_answers.append(answer)
+        
+        response = {"answers": json_safe_answers}
         if include_metadata:
             response["metadata"] = metadata
         
-        logger.info(f"Analysis completed. Returning {len(all_answers)} answers.")
+        logger.info(f"Analysis completed. Returning {len(json_safe_answers)} answers.")
+        logger.info(f"Answer types: {[type(ans).__name__ for ans in json_safe_answers]}")
         return response
         
     except HTTPException:
@@ -367,16 +402,16 @@ async def analyze_data(
         logger.error(f"Unexpected error in analysis: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
 
-def extract_answers_from_results(results: Any, questions: List[str]) -> List[str]:
+def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any]:
     """
-    Extract simple string answers from complex analysis results
+    Extract answers from complex analysis results, preserving original types
     
     Args:
         results: Analysis results from modules (can be dict, list, or other)
         questions: Original questions
         
     Returns:
-        List of string answers
+        List of answers preserving original types (int, float, str, etc.)
     """
     answers = []
     
@@ -439,41 +474,34 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[str
         logger.error(f"Error extracting answers: {str(e)}")
         return [f"Error processing results: {str(e)}"] * len(questions)
 
-def format_single_result(item: Any) -> str:
-    """Format a single result item into a string"""
+def format_single_result(item: Any) -> Any:
+    """Format a single result item, ensuring NumPy types are converted to Python types"""
     import numpy as np
     
     if isinstance(item, str):
-        if item.startswith("data:image"):
-            return item  # Return the full base64 string
-        else:
-            return item
-    elif isinstance(item, np.number):
-        # Convert numpy numbers to regular Python numbers
-        return str(float(item))
+        return item  # Keep strings as-is (including base64 images)
+    elif isinstance(item, np.integer):
+        return int(item)  # Convert to Python int
+    elif isinstance(item, np.floating):
+        return float(item)  # Convert to Python float
+    elif isinstance(item, np.ndarray):
+        return item.tolist()  # Convert arrays to lists
     elif isinstance(item, (int, float)):
-        return str(item)
+        return item  # Already Python types
     elif isinstance(item, dict):
-        return json.dumps(item, indent=2)
+        return item  # Return dict as-is for JSON response
     elif isinstance(item, list):
-        return str(item)
+        return item  # Return list as-is
     else:
-        return str(item)
+        return item  # Return other types as-is
 
-def format_module_results(results: Dict[str, Any]) -> List[str]:
-    """Format module-specific results into string answers"""
+def format_module_results(results: Dict[str, Any]) -> List[Any]:
+    """Format module-specific dictionary results into answers"""
     answers = []
     
     for key, value in results.items():
-        if isinstance(value, str):
-            if value.startswith("data:image"):
-                answers.append("Chart generated (base64 encoded image)")
-def format_module_results(results: Dict[str, Any]) -> List[str]:
-    """Format module-specific dictionary results into string answers"""
-    answers = []
-    
-    for key, value in results.items():
-        answers.append(format_single_result(value))
+        formatted_value = format_single_result(value)
+        answers.append(formatted_value)
     
     return answers
 

@@ -31,6 +31,25 @@ class CSVAnalysisModule:
             'sales', 'customer', 'financial', 'hr', 'marketing', 
             'inventory', 'operations', 'general'
         ]
+    
+    def _convert_to_python_types(self, value):
+        """
+        Convert NumPy types to pure Python types
+        
+        Args:
+            value: Any value that might be a NumPy type
+            
+        Returns:
+            Pure Python type equivalent
+        """
+        if isinstance(value, np.integer):
+            return int(value)
+        elif isinstance(value, np.floating):
+            return float(value)
+        elif isinstance(value, np.ndarray):
+            return value.tolist()
+        else:
+            return value
         
     def load_and_validate_csv(self, csv_file_path: str) -> pd.DataFrame:
         """

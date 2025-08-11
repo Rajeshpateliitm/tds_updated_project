@@ -165,12 +165,10 @@ You are a Data Analysis Router. Analyze the following questions and determine:
 Questions:
 {questions_text}
 
-Available modules:
-- web_scraping: For Wikipedia data, movie analysis, web scraping tasks
-- database: For DuckDB queries, S3 Parquet files, Indian court data analysis
-- csv: For uploaded CSV/Excel files, business data analysis
-
-Response format (JSON):
+        Available modules:
+        - web_scraping: For ANY website scraping (Wikipedia, news sites, data portals), movie analysis, table extraction
+        - database: For DuckDB queries, S3 Parquet files, Indian court data analysis
+        - csv: For uploaded CSV/Excel files, business data analysisResponse format (JSON):
 {{
     "module": "module_name",
     "data_source": "specific_source_if_mentioned",
@@ -260,28 +258,36 @@ Response format (JSON):
             return {"error": str(e)}
     
     def _execute_web_scraping_analysis(self, request: AnalysisRequest) -> Dict[str, Any]:
-        """Execute web scraping analysis"""
+        """Execute web scraping analysis for ANY website"""
         try:
-            # Check if questions contain Wikipedia-specific requests
-            wikipedia_keywords = ['wikipedia', 'highest-grossing', 'movie', 'film']
-            is_wikipedia = any(keyword in ' '.join(request.questions).lower() 
-                             for keyword in wikipedia_keywords)
+            questions_text = ' '.join(request.questions).lower()
             
-            if is_wikipedia:
-                # Use Wikipedia movie analysis
-                tables = self.web_scraping_module.scrape_wikipedia_tables(
-                    "https://en.wikipedia.org/wiki/List_of_highest-grossing_films"
-                )
-                
-                if tables is not None and not tables.empty:
-                    return self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
+            # Check if it's Wikipedia movies (use specialized analysis)
+            if 'wikipedia.org' in questions_text and any(keyword in questions_text for keyword in ['movie', 'film', 'highest-grossing']):
+                results = self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
+                return {
+                    "results": results,
+                    "module": "web_scraping", 
+                    "type": "wikipedia_movies"
+                }
             
-            # For other web scraping requests, return template response
-            return {
-                "message": "Web scraping analysis ready",
-                "questions_received": len(request.questions),
-                "module": "web_scraping"
-            }
+            # For any other website (news, data portals, general sites)
+            elif any(url_pattern in questions_text for url_pattern in ['http://', 'https://', '.com', '.org', '.net']):
+                results = self.web_scraping_module.process_general_website_analysis(request.questions)
+                return {
+                    "results": results,
+                    "module": "web_scraping",
+                    "type": "general_website"
+                }
+            
+            # Fallback: assume Wikipedia if no explicit URL
+            else:
+                results = self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
+                return {
+                    "results": results,
+                    "module": "web_scraping",
+                    "type": "fallback_wikipedia"
+                }
             
         except Exception as e:
             logger.error(f"Error in web scraping analysis: {str(e)}")

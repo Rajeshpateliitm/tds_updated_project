@@ -1,0 +1,6 @@
+Scrape and analyze population data: https://en.wikipedia.org/wiki/List_of_countries_and_dependencies_by_population
+
+1. How many countries have a population over 100 million people?
+2. What is the total population of Asia?
+3. Which continent has the most countries in the top 50?
+4. Generate a scatter plot showing population vs area for all countries

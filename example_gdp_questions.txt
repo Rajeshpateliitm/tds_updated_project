@@ -1,0 +1,6 @@
+Analyze data from any website: https://en.wikipedia.org/wiki/List_of_countries_by_GDP_(nominal)
+
+1. How many countries have a GDP over $1 trillion?
+2. What is the average GDP of the top 10 countries?
+3. Which country has the highest GDP per capita?
+4. Create a bar chart showing the top 15 countries by GDP
