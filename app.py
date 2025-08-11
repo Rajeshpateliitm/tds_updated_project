@@ -173,10 +173,14 @@ async def health_check():
         logger.error(f"Health check failed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Health check failed: {str(e)}")
 
-@app.post("/api",
-          response_model=ApiResponse,
-          summary="Universal Data Analysis Endpoint",
-          description="Single endpoint that handles all types of data analysis")
+@app.post("/analyze", 
+          summary="Universal Data Analysis", 
+          description="Analyze questions with optional data files using appropriate modules",
+          response_model=None,  # Allow flexible response format
+          responses={
+              200: {"description": "Analysis results", 
+                   "content": {"application/json": {"example": [1, "Titanic", 0.485782, "data:image/..."]}}}
+          })
 async def analyze_data(
     questions: Optional[str] = Form(None, description="Analysis questions (one per line or comma-separated)"),
     questions_file: Optional[UploadFile] = File(None, description="Text file containing questions"),
@@ -388,13 +392,22 @@ async def analyze_data(
             else:
                 json_safe_answers.append(answer)
         
-        response = {"answers": json_safe_answers}
+        # Return format based on whether metadata is requested
         if include_metadata:
-            response["metadata"] = metadata
+            response_data = {"answers": json_safe_answers, "metadata": metadata}
+        else:
+            # Return just the answers as a raw list (not wrapped in {"answers": ...})
+            response_data = json_safe_answers
         
         logger.info(f"Analysis completed. Returning {len(json_safe_answers)} answers.")
         logger.info(f"Answer types: {[type(ans).__name__ for ans in json_safe_answers]}")
-        return response
+        
+        # Use JSONResponse with custom encoder for better control
+        return JSONResponse(
+            content=response_data,
+            status_code=200,
+            headers={"Content-Type": "application/json"}
+        )
         
     except HTTPException:
         raise
@@ -413,66 +426,66 @@ def extract_answers_from_results(results: Any, questions: List[str]) -> List[Any
     Returns:
         List of answers preserving original types (int, float, str, etc.)
     """
-    answers = []
-    
     try:
         logger.info(f"Processing results of type: {type(results)}")
         logger.info(f"Results content: {results}")
         logger.info(f"Number of questions: {len(questions)}")
         
         if isinstance(results, list):
-            # Results already in list format (from web scraping module)
             logger.info(f"Processing list results with {len(results)} items")
+            
+            # Look for the actual answer (first non-string item that's not metadata)
             for i, item in enumerate(results):
-                answer = format_single_result(item)
-                answers.append(answer)
-                logger.info(f"Added answer {i+1}: {answer[:100]}...")
+                logger.info(f"Examining item {i}: {item} (type: {type(item)})")
+                
+                # Skip module metadata strings
+                if isinstance(item, str) and item in ['web_scraping', 'fallback_wikipedia', 'csv_analysis', 'database']:
+                    logger.info(f"Skipping metadata: {item}")
+                    continue
+                
+                # Found the actual answer - return it immediately
+                if isinstance(item, list):
+                    # This list IS the answer, return it directly
+                    logger.info(f"Found complete answer list: {item}")
+                    return item  # Return as-is without any processing
+                else:
+                    # Single item answer
+                    logger.info(f"Found single answer: {item}")
+                    return [item]  # Wrap single item in list
+            
+            # Fallback - return all non-metadata items
+            return [item for item in results if not (isinstance(item, str) and item in ['web_scraping', 'fallback_wikipedia', 'csv_analysis', 'database'])]
                 
         elif isinstance(results, dict):
-            # Handle different dictionary result formats
-            if "results" in results and isinstance(results["results"], dict):
-                # Format: {"results": {"analysis_1": {"results": {...}}}}
-                for analysis_key, analysis_data in results["results"].items():
-                    if isinstance(analysis_data, dict) and "results" in analysis_data:
-                        module_results = analysis_data["results"]
-                        if isinstance(module_results, list):
-                            for item in module_results:
-                                answers.append(format_single_result(item))
-                        else:
-                            answers.extend(format_module_results(module_results))
-            elif any(key.startswith("analysis_") for key in results.keys()):
-                # Direct analysis results
-                for key, value in results.items():
-                    if key.startswith("analysis_"):
-                        if isinstance(value, dict) and "results" in value:
-                            if isinstance(value["results"], list):
-                                for item in value["results"]:
-                                    answers.append(format_single_result(item))
-                            else:
-                                answers.extend(format_module_results(value["results"]))
-            else:
-                # Direct results format
-                if isinstance(results, dict):
-                    answers.extend(format_module_results(results))
+            # Handle dictionary results
+            logger.info(f"Processing dictionary with keys: {results.keys()}")
+            
+            # Check for direct 'results' key containing the answer
+            if 'results' in results:
+                answer_data = results['results']
+                logger.info(f"Found 'results' key with data: {answer_data} (type: {type(answer_data)})")
+                
+                if isinstance(answer_data, list):
+                    # This is the answer list - return it directly
+                    logger.info(f"Returning answer list directly: {answer_data}")
+                    return answer_data
                 else:
-                    answers.append(format_single_result(results))
+                    # Single result
+                    return [answer_data]
+            
+            # Fallback for other dictionary formats
+            answers = []
+            for key, value in results.items():
+                if key not in ['module', 'type', 'metadata']:  # Skip metadata keys
+                    answers.append(value)
+            return answers
         else:
             # Single result
-            answers.append(format_single_result(results))
-        
-        # Return answers without any padding - only what we actually got
-        logger.info(f"Got {len(answers)} answers for {len(questions)} questions")
-        
-        # Return up to the number of questions (trim if we have more, don't pad if we have fewer)
-        final_answers = answers[:len(questions)] if len(answers) > len(questions) else answers
-        logger.info(f"Final: Returning {len(final_answers)} answers for {len(questions)} questions")
-        for i, answer in enumerate(final_answers):
-            logger.info(f"Answer {i+1}: {answer[:100]}...")
-        return final_answers
-        
+            return [results]
+            
     except Exception as e:
         logger.error(f"Error extracting answers: {str(e)}")
-        return [f"Error processing results: {str(e)}"] * len(questions)
+        return [f"Error processing results: {str(e)}"]
 
 def format_single_result(item: Any) -> Any:
     """Format a single result item, ensuring NumPy types are converted to Python types"""
