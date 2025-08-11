@@ -274,12 +274,7 @@ Response format (JSON):
                 )
                 
                 if tables is not None and not tables.empty:
-                    results = self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
-                    # Convert list results to dict format
-                    if isinstance(results, list):
-                        return {"results": results}
-                    else:
-                        return results
+                    return self.web_scraping_module.process_wikipedia_movies_analysis(request.questions)
             
             # For other web scraping requests, return template response
             return {

@@ -433,34 +433,47 @@ class WebScrapingModule:
             
             logger.info(f"Identified columns - Revenue: {revenue_col}, Rank: {rank_col}, Peak: {peak_col}, Year: {year_col}, Title: {title_col}")
             
+            logger.info(f"Processing {len(questions)} questions:")
+            for i, q in enumerate(questions, 1):
+                logger.info(f"  Q{i}: {q}")
+            
             results = []
             
-            for question in questions:
+            for i, question in enumerate(questions, 1):
+                logger.info(f"Processing question {i}: {question}")
                 if "2 bn movies" in question.lower() and "before 2000" in question.lower():
                     # Question 1: $2B movies before 2000
                     count = self.analyze_billion_dollar_movies(clean_df, revenue_col, year_col, 2000)
                     results.append(count)
+                    logger.info(f"  -> Added result for Q{i}: {count}")
                     
                 elif "earliest film" in question.lower() and "1.5 bn" in question.lower():
                     # Question 2: Earliest film over $1.5B
                     title = self.find_earliest_high_grossing_film(clean_df, revenue_col, year_col, title_col, 1.5e9)
                     results.append(title)
+                    logger.info(f"  -> Added result for Q{i}: {title}")
                     
                 elif "correlation" in question.lower() and "rank" in question.lower() and "peak" in question.lower():
                     # Question 3: Rank-Peak correlation
                     if peak_col:
                         correlation = self.calculate_rank_peak_correlation(clean_df, rank_col, peak_col)
                         results.append(correlation)
+                        logger.info(f"  -> Added result for Q{i}: correlation = {correlation}")
                     else:
                         results.append("Peak column not found")
+                        logger.info(f"  -> Added result for Q{i}: Peak column not found")
                         
                 elif "scatterplot" in question.lower() and "regression line" in question.lower():
                     # Question 4: Scatterplot visualization
                     if peak_col:
                         chart = self.create_rank_peak_scatterplot(clean_df, rank_col, peak_col)
                         results.append(chart)
+                        logger.info(f"  -> Added result for Q{i}: chart generated ({len(chart) if isinstance(chart, str) else 'N/A'} chars)")
                     else:
                         results.append("Peak column not found")
+                        logger.info(f"  -> Added result for Q{i}: Peak column not found")
+                else:
+                    logger.info(f"  -> No match found for Q{i}, skipping")
             
             logger.info(f"Analysis complete. Generated {len(results)} results")
             return results

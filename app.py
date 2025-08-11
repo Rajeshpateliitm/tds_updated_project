@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional, Union
 import pandas as pd
+import numpy as np
 import json
 import logging
 import tempfile
@@ -205,24 +206,40 @@ async def analyze_data(
                 # Extract actual questions (lines that are numbered or contain question indicators)
                 raw_lines = [q.strip() for q in questions_text.split('\n') if q.strip()]
                 file_questions = []
+                current_question = ""
                 
                 for line in raw_lines:
                     # Skip instruction lines, URLs, and non-question content
                     if any(skip_word in line.lower() for skip_word in [
-                        'scrape', 'wikipedia', 'url:', 'http', 'answer the following',
-                        'respond with', 'json array', 'return as', 'data uri'
+                        'scrape the list', 'wikipedia', 'url:', 'http', 'answer the following',
+                        'respond with', 'json array', 'return as a base', 'data uri', 'string',
+                        'base-64 encoded', 'under 100,000 bytes', 'iVBORw0KG'
                     ]):
                         continue
                     
-                    # Include lines that look like questions (numbered or contain question words)
-                    if (line.endswith('?') or 
-                        any(line.lower().startswith(f'{i}.') for i in range(1, 20)) or
-                        any(qword in line.lower() for qword in ['how many', 'which', 'what', 'draw', 'show', 'calculate'])):
-                        # Clean numbered prefixes
-                        clean_line = re.sub(r'^\d+\.\s*', '', line)
-                        file_questions.append(clean_line.strip())
+                    # Check if this is a numbered question start
+                    if re.match(r'^\d+\.', line):
+                        # Save previous question if exists
+                        if current_question.strip():
+                            file_questions.append(current_question.strip())
+                        # Start new question (remove number prefix)
+                        current_question = re.sub(r'^\d+\.\s*', '', line)
+                    else:
+                        # This might be a continuation of the previous question
+                        if current_question and len(line) > 10:  # Only append substantial continuations
+                            current_question += " " + line
                 
-                question_list.extend(file_questions)
+                # Don't forget the last question
+                if current_question.strip():
+                    file_questions.append(current_question.strip())
+                
+                # Additional filtering for valid questions only
+                final_questions = []
+                for q in file_questions:
+                    if len(q) > 10 and (q.endswith('?') or 'draw' in q.lower() or 'plot' in q.lower()):
+                        final_questions.append(q)
+                
+                question_list.extend(final_questions)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Error reading questions file: {str(e)}")
         
@@ -350,12 +367,12 @@ async def analyze_data(
         logger.error(f"Unexpected error in analysis: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
 
-def extract_answers_from_results(results: Dict[str, Any], questions: List[str]) -> List[str]:
+def extract_answers_from_results(results: Any, questions: List[str]) -> List[str]:
     """
     Extract simple string answers from complex analysis results
     
     Args:
-        results: Analysis results from modules
+        results: Analysis results from modules (can be dict, list, or other)
         questions: Original questions
         
     Returns:
@@ -364,40 +381,84 @@ def extract_answers_from_results(results: Dict[str, Any], questions: List[str]) 
     answers = []
     
     try:
-        if isinstance(results, dict):
-            # Handle different result formats
+        logger.info(f"Processing results of type: {type(results)}")
+        logger.info(f"Results content: {results}")
+        logger.info(f"Number of questions: {len(questions)}")
+        
+        if isinstance(results, list):
+            # Results already in list format (from web scraping module)
+            logger.info(f"Processing list results with {len(results)} items")
+            for i, item in enumerate(results):
+                answer = format_single_result(item)
+                answers.append(answer)
+                logger.info(f"Added answer {i+1}: {answer[:100]}...")
+                
+        elif isinstance(results, dict):
+            # Handle different dictionary result formats
             if "results" in results and isinstance(results["results"], dict):
                 # Format: {"results": {"analysis_1": {"results": {...}}}}
                 for analysis_key, analysis_data in results["results"].items():
                     if isinstance(analysis_data, dict) and "results" in analysis_data:
                         module_results = analysis_data["results"]
-                        answers.extend(format_module_results(module_results))
+                        if isinstance(module_results, list):
+                            for item in module_results:
+                                answers.append(format_single_result(item))
+                        else:
+                            answers.extend(format_module_results(module_results))
             elif any(key.startswith("analysis_") for key in results.keys()):
                 # Direct analysis results
                 for key, value in results.items():
                     if key.startswith("analysis_"):
                         if isinstance(value, dict) and "results" in value:
-                            answers.extend(format_module_results(value["results"]))
+                            if isinstance(value["results"], list):
+                                for item in value["results"]:
+                                    answers.append(format_single_result(item))
+                            else:
+                                answers.extend(format_module_results(value["results"]))
             else:
                 # Direct results format
-                answers.extend(format_module_results(results))
-        
-        elif isinstance(results, list):
-            # Results already in list format
-            answers = [str(item) for item in results]
+                if isinstance(results, dict):
+                    answers.extend(format_module_results(results))
+                else:
+                    answers.append(format_single_result(results))
         else:
             # Single result
-            answers = [str(results)]
+            answers.append(format_single_result(results))
         
-        # Ensure we have answers for all questions
-        while len(answers) < len(questions):
-            answers.append("No answer available for this question.")
+        # Return answers without any padding - only what we actually got
+        logger.info(f"Got {len(answers)} answers for {len(questions)} questions")
         
-        return answers[:len(questions)]  # Return same number as questions
+        # Return up to the number of questions (trim if we have more, don't pad if we have fewer)
+        final_answers = answers[:len(questions)] if len(answers) > len(questions) else answers
+        logger.info(f"Final: Returning {len(final_answers)} answers for {len(questions)} questions")
+        for i, answer in enumerate(final_answers):
+            logger.info(f"Answer {i+1}: {answer[:100]}...")
+        return final_answers
         
     except Exception as e:
         logger.error(f"Error extracting answers: {str(e)}")
         return [f"Error processing results: {str(e)}"] * len(questions)
+
+def format_single_result(item: Any) -> str:
+    """Format a single result item into a string"""
+    import numpy as np
+    
+    if isinstance(item, str):
+        if item.startswith("data:image"):
+            return item  # Return the full base64 string
+        else:
+            return item
+    elif isinstance(item, np.number):
+        # Convert numpy numbers to regular Python numbers
+        return str(float(item))
+    elif isinstance(item, (int, float)):
+        return str(item)
+    elif isinstance(item, dict):
+        return json.dumps(item, indent=2)
+    elif isinstance(item, list):
+        return str(item)
+    else:
+        return str(item)
 
 def format_module_results(results: Dict[str, Any]) -> List[str]:
     """Format module-specific results into string answers"""
@@ -407,18 +468,12 @@ def format_module_results(results: Dict[str, Any]) -> List[str]:
         if isinstance(value, str):
             if value.startswith("data:image"):
                 answers.append("Chart generated (base64 encoded image)")
-            else:
-                answers.append(value)
-        elif isinstance(value, dict):
-            # Format dictionary as readable string
-            formatted_dict = json.dumps(value, indent=2)
-            answers.append(formatted_dict)
-        elif isinstance(value, list):
-            answers.append(str(value))
-        elif isinstance(value, (int, float)):
-            answers.append(str(value))
-        else:
-            answers.append(str(value))
+def format_module_results(results: Dict[str, Any]) -> List[str]:
+    """Format module-specific dictionary results into string answers"""
+    answers = []
+    
+    for key, value in results.items():
+        answers.append(format_single_result(value))
     
     return answers
 
