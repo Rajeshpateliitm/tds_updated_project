@@ -571,18 +571,27 @@ class CSVAnalysisModule:
         source_col = self._find_column(df, ['source', 'from', 'node1', 'start'])
         target_col = self._find_column(df, ['target', 'to', 'node2', 'end'])
         
+        # Check for weather data columns
+        temp_col = self._find_column(df, ['temperature_c', 'temp_c', 'temperature', 'temp'])
+        precip_col = self._find_column(df, ['precip_mm', 'precipitation_mm', 'precipitation', 'precip', 'rain_mm'])
+        
         logger.info(f"Found columns - date: {date_col}, sales: {sales_col}, region: {region_col}")
         logger.info(f"Network columns - source: {source_col}, target: {target_col}")
+        logger.info(f"Weather columns - temp: {temp_col}, precip: {precip_col}")
         logger.info(f"DataFrame columns: {list(df.columns)}")
         logger.info(f"DataFrame shape: {df.shape}")
         logger.info(f"Sample data:\n{df.head()}")
         
-        # Check if this is network data
+        # Check data type
         is_network_data = source_col is not None and target_col is not None
+        is_weather_data = temp_col is not None and precip_col is not None
         logger.info(f"Is network data: {is_network_data}")
+        logger.info(f"Is weather data: {is_weather_data}")
         
         if is_network_data:
             return self._handle_network_analysis(df, full_request, source_col, target_col)
+        elif is_weather_data:
+            return self._handle_weather_analysis(df, full_request, date_col, temp_col, precip_col)
         
         # Convert date column if exists (for sales data)
         if date_col:
@@ -893,6 +902,169 @@ class CSVAnalysisModule:
         except Exception as e:
             logger.error(f"Error creating degree histogram: {str(e)}")
             return "Error creating degree histogram"
+    
+    def _handle_weather_analysis(self, df: pd.DataFrame, full_request: str, date_col: str, temp_col: str, precip_col: str) -> Dict[str, Any]:
+        """
+        Handle weather data analysis
+        
+        Args:
+            df: DataFrame with weather data
+            full_request: Full request text
+            date_col: Date column name
+            temp_col: Temperature column name
+            precip_col: Precipitation column name
+            
+        Returns:
+            Dictionary with weather analysis results
+        """
+        try:
+            logger.info("Processing weather analysis")
+            
+            # Convert date column if exists
+            if date_col:
+                df[date_col] = pd.to_datetime(df[date_col], errors='coerce')
+            
+            results = {}
+            
+            # Extract individual questions from the request
+            lines = full_request.split('\n')
+            individual_questions = []
+            for line in lines:
+                if re.match(r'^\d+\.', line.strip()):
+                    individual_questions.append(line.strip())
+            
+            logger.info(f"Found {len(individual_questions)} weather questions")
+            
+            for question in individual_questions:
+                question_lower = question.lower()
+                logger.info(f"Processing weather question: {question}")
+                logger.info(f"Question lower: {question_lower}")
+                
+                # Question 1: Average temperature
+                if 'average temperature' in question_lower or ('average' in question_lower and 'temperature' in question_lower):
+                    if temp_col:
+                        avg_temp = self._convert_to_python_types(df[temp_col].mean())
+                        results['average_temp_c'] = avg_temp
+                        logger.info(f"Average temperature: {avg_temp}°C")
+                
+                # Question 2: Date with highest precipitation
+                elif ('precipitation highest' in question_lower or 'highest precipitation' in question_lower or 
+                      ('precipitation' in question_lower and 'highest' in question_lower)):
+                    if precip_col and date_col:
+                        max_precip_idx = df[precip_col].idxmax()
+                        max_precip_date = df.loc[max_precip_idx, date_col]
+                        if pd.isna(max_precip_date):
+                            results['max_precip_date'] = str(df.loc[max_precip_idx, date_col])
+                        else:
+                            results['max_precip_date'] = max_precip_date.strftime('%Y-%m-%d')
+                        logger.info(f"Max precipitation date: {results['max_precip_date']}")
+                
+                # Question 3: Minimum temperature
+                elif 'minimum temperature' in question_lower or ('minimum' in question_lower and 'temperature' in question_lower):
+                    if temp_col:
+                        min_temp = self._convert_to_python_types(df[temp_col].min())
+                        results['min_temp_c'] = min_temp
+                        logger.info(f"Minimum temperature: {min_temp}°C")
+                
+                # Question 4: Temperature-precipitation correlation
+                elif ('correlation' in question_lower and 'temperature' in question_lower and 'precipitation' in question_lower):
+                    if temp_col and precip_col:
+                        correlation = df[temp_col].corr(df[precip_col])
+                        results['temp_precip_correlation'] = self._convert_to_python_types(correlation)
+                        logger.info(f"Temperature-precipitation correlation: {correlation}")
+                
+                # Question 5: Average precipitation
+                elif 'average precipitation' in question_lower or ('average' in question_lower and 'precipitation' in question_lower):
+                    if precip_col:
+                        avg_precip = self._convert_to_python_types(df[precip_col].mean())
+                        results['average_precip_mm'] = avg_precip
+                        logger.info(f"Average precipitation: {avg_precip} mm")
+                
+                # Question 6: Temperature line chart
+                elif ('temperature' in question_lower and ('line chart' in question_lower or 'plot' in question_lower)):
+                    if temp_col and date_col:
+                        chart_b64 = self._create_temperature_line_chart(df, date_col, temp_col)
+                        results['temp_line_chart'] = chart_b64
+                        logger.info("Created temperature line chart")
+                
+                # Question 7: Precipitation histogram
+                elif ('precipitation' in question_lower and ('histogram' in question_lower or 'plot' in question_lower)):
+                    if precip_col:
+                        chart_b64 = self._create_precipitation_histogram(df, precip_col)
+                        results['precip_histogram'] = chart_b64
+                        logger.info("Created precipitation histogram")
+                
+                logger.info(f"Question processed, results so far: {list(results.keys())}")
+            
+            logger.info(f"Weather analysis complete with keys: {list(results.keys())}")
+            return results
+            
+        except Exception as e:
+            logger.error(f"Error in weather analysis: {str(e)}")
+            return {"error": f"Weather analysis failed: {str(e)}"}
+    
+    def _create_temperature_line_chart(self, df: pd.DataFrame, date_col: str, temp_col: str) -> str:
+        """Create temperature line chart over time"""
+        try:
+            # Sort by date
+            df_sorted = df.sort_values(date_col) if date_col else df
+            
+            plt.figure(figsize=(12, 6))
+            if date_col:
+                plt.plot(df_sorted[date_col], df_sorted[temp_col], color='red', linewidth=2, marker='o')
+            else:
+                plt.plot(df_sorted[temp_col], color='red', linewidth=2, marker='o')
+            
+            plt.title('Temperature Over Time')
+            plt.xlabel('Date' if date_col else 'Index')
+            plt.ylabel('Temperature (°C)')
+            plt.grid(True, alpha=0.3)
+            
+            if date_col:
+                plt.xticks(rotation=45)
+            
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating temperature line chart: {str(e)}")
+            return "Error creating temperature chart"
+    
+    def _create_precipitation_histogram(self, df: pd.DataFrame, precip_col: str) -> str:
+        """Create precipitation histogram"""
+        try:
+            plt.figure(figsize=(10, 6))
+            plt.hist(df[precip_col], bins=max(1, int(len(df)/2)), color='orange', alpha=0.7, edgecolor='black')
+            plt.title('Precipitation Distribution')
+            plt.xlabel('Precipitation (mm)')
+            plt.ylabel('Frequency')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=100, bbox_inches='tight')
+            buffer.seek(0)
+            image_png = buffer.getvalue()
+            buffer.close()
+            plt.close()
+            
+            graphic = base64.b64encode(image_png).decode('utf-8')
+            return f"data:image/png;base64,{graphic}"
+            
+        except Exception as e:
+            logger.error(f"Error creating precipitation histogram: {str(e)}")
+            return "Error creating precipitation histogram"
     
     def _perform_generic_analysis(self, df: pd.DataFrame, questions: List[str]) -> Dict[str, Any]:
         """Perform generic analysis for unknown domains"""
