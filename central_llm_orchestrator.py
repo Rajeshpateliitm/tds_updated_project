@@ -296,22 +296,13 @@ Questions:
     def _execute_database_analysis(self, request: AnalysisRequest) -> Dict[str, Any]:
         """Execute database analysis"""
         try:
-            # Check if questions are about Indian court data
-            court_keywords = ['court', 'case', 'legal', 'judgment', 'indian']
-            is_court_data = any(keyword in ' '.join(request.questions).lower() 
-                              for keyword in court_keywords)
-            
-            if is_court_data:
-                # Execute database queries
-                return self.database_module.process_database_analysis(request.questions)
-            
-            # For other database requests
-            return {
-                "message": "Database analysis ready",
-                "questions_received": len(request.questions),
-                "module": "database"
-            }
-            
+            # Use additional_params if present, else fallback to questions
+            params = request.additional_params if request.additional_params else {"questions": request.questions}
+            # If 'parameters' key exists, unwrap it
+            if isinstance(params, dict) and 'parameters' in params:
+                params = params['parameters']
+            logger.info(f"Passing to database_module.process_database_analysis: {params}")
+            return self.database_module.process_database_analysis(params)
         except Exception as e:
             logger.error(f"Error in database analysis: {str(e)}")
             return {"error": str(e)}

@@ -11,6 +11,17 @@ from typing import List, Dict, Any, Optional, Union
 import pandas as pd
 import numpy as np
 import json
+from datetime import datetime, date
+def convert_datetime(obj):
+    """Recursively convert datetime/date objects in dicts/lists to ISO strings."""
+    if isinstance(obj, dict):
+        return {k: convert_datetime(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [convert_datetime(v) for v in obj]
+    elif isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    else:
+        return obj
 import logging
 import tempfile
 import os
@@ -237,6 +248,10 @@ async def analyze_data(
                     # Handle as a single structured request
                     logger.info("Detected structured JSON format request")
                     question_list = [questions_text.strip()]  # Pass entire content as one question
+                elif any(keyword in questions_text.lower() for keyword in ['duckdb', 'sql', 'select', 'from', 'where', 'install httpfs']):
+                    # Handle as database/SQL analysis request
+                    logger.info("Detected database/SQL analysis request")
+                    question_list = [questions_text.strip()]  # Pass entire content as one question
                 else:
                     # Extract individual questions (existing logic)
                     raw_lines = [q.strip() for q in questions_text.split('\n') if q.strip()]
@@ -381,9 +396,15 @@ async def analyze_data(
                 # Handle structured vs list answers differently
                 logger.info(f"MAIN DEBUG: is_structured_request={is_structured_request}, isinstance(answers, dict)={isinstance(answers, dict)}")
                 if is_structured_request and isinstance(answers, dict):
-                    # For structured requests, append the dictionary directly
-                    all_answers.append(answers)
-                    logger.info(f"MAIN DEBUG: Appended structured dictionary to all_answers")
+                    # For structured requests, use the dictionary directly and break
+                    all_answers = [answers]
+                    logger.info(f"MAIN DEBUG: Set all_answers to structured dictionary and breaking loop")
+                    break
+                elif isinstance(answers, dict):
+                    # For non-structured requests, also use the dictionary directly and break
+                    all_answers = [answers]
+                    logger.info(f"MAIN DEBUG: Set all_answers to dictionary and breaking loop")
+                    break
                 else:
                     # For list answers, extend as usual
                     all_answers.extend(answers)
@@ -410,8 +431,11 @@ async def analyze_data(
         logger.info(f"all_answers length: {len(all_answers)}")
         logger.info(f"all_answers types: {[type(ans) for ans in all_answers]}")
         
+        # Always return the dictionary directly for structured requests
         if is_structured_request and len(all_answers) == 1 and isinstance(all_answers[0], dict):
-            # For structured JSON requests, return the dictionary directly
+            response_data = all_answers[0]
+            logger.info(f"Structured response: {response_data}")
+        elif len(all_answers) == 1 and isinstance(all_answers[0], dict):
             response_data = all_answers[0]
             logger.info(f"Structured response: {response_data}")
         else:
@@ -427,19 +451,18 @@ async def analyze_data(
                     json_safe_answers.append(answer.tolist())
                 else:
                     json_safe_answers.append(answer)
-            
             # Return format based on whether metadata is requested
             if include_metadata:
                 response_data = {"answers": json_safe_answers, "metadata": metadata}
             else:
-                # Return just the answers as a raw list (not wrapped in {"answers": ...})
                 response_data = json_safe_answers
         
         logger.info(f"Analysis completed. Returning response of type: {type(response_data)}")
         
-        # Use JSONResponse with custom encoder for better control
+        # Convert datetime objects before returning JSONResponse
+        safe_response_data = convert_datetime(response_data)
         return JSONResponse(
-            content=response_data,
+            content=safe_response_data,
             status_code=200,
             headers={"Content-Type": "application/json"}
         )
@@ -506,40 +529,19 @@ def extract_answers_from_results(results: Any, questions: List[str], is_structur
         elif isinstance(results, dict):
             # Handle dictionary results
             logger.info(f"Processing dictionary with keys: {results.keys()}")
-            
-            # Check for direct 'results' key containing the answer
-            if 'results' in results:
-                answer_data = results['results']
-                logger.info(f"Found 'results' key with data: {answer_data} (type: {type(answer_data)})")
-                
-                if isinstance(answer_data, dict) and is_structured_request:
-                    # For structured requests, return the dictionary directly
-                    logger.info(f"Returning structured dictionary: {answer_data}")
-                    return answer_data
-                elif isinstance(answer_data, list):
-                    # This is the answer list - return it directly
-                    logger.info(f"Returning answer list directly: {answer_data}")
-                    return answer_data
-                else:
-                    # Single result
-                    return [answer_data]
-            
-            # If it's already a structured response, return it as-is
-            if is_structured_request and not any(key in results for key in ['module', 'type', 'metadata']):
-                logger.info(f"EXTRACTION DEBUG: Structured request check: is_structured_request={is_structured_request}")
-                logger.info(f"EXTRACTION DEBUG: Metadata keys check: has_metadata_keys={any(key in results for key in ['module', 'type', 'metadata'])}")
-                logger.info(f"EXTRACTION DEBUG: Returning structured dictionary directly: {results}")
-                return results
-            
-            # Fallback for other dictionary formats
-            logger.info(f"EXTRACTION DEBUG: Falling through to fallback logic. is_structured_request={is_structured_request}")
-            answers = []
-            for key, value in results.items():
-                if key not in ['module', 'type', 'metadata']:  # Skip metadata keys
-                    logger.info(f"EXTRACTION DEBUG: Adding value for key {key}: {value} (type: {type(value)})")
-                    answers.append(value)
-            logger.info(f"EXTRACTION DEBUG: Fallback returning answers: {answers}")
-            return answers
+            # If it's a metadata dict, fallback to previous logic
+            if any(key in results for key in ['module', 'type', 'metadata']):
+                logger.info(f"EXTRACTION DEBUG: Metadata dict detected, falling through to fallback logic.")
+                answers = []
+                for key, value in results.items():
+                    if key not in ['module', 'type', 'metadata']:
+                        logger.info(f"EXTRACTION DEBUG: Adding value for key {key}: {value} (type: {type(value)})")
+                        answers.append(value)
+                logger.info(f"EXTRACTION DEBUG: Fallback returning answers: {answers}")
+                return answers
+            # Otherwise, return the dict as-is (preserve question-to-answer mapping)
+            logger.info(f"EXTRACTION DEBUG: Returning dictionary directly: {results}")
+            return results
         else:
             # Single result
             return [results]
@@ -619,17 +621,20 @@ def format_module_results(results: Dict[str, Any]) -> List[Any]:
 # Error handlers
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):
+    # Convert datetime objects in error response
+    safe_error = convert_datetime(ErrorResponse(error=exc.detail).dict())
     return JSONResponse(
         status_code=exc.status_code,
-        content=ErrorResponse(error=exc.detail).dict()
+        content=safe_error
     )
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request, exc):
     logger.error(f"Unhandled exception: {str(exc)}")
+    safe_error = convert_datetime(ErrorResponse(error="Internal server error occurred").dict())
     return JSONResponse(
         status_code=500,
-        content=ErrorResponse(error="Internal server error occurred").dict()
+        content=safe_error
     )
 
 def main():
