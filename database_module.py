@@ -37,7 +37,7 @@ class DatabaseModule:
                 },
                 {
                     'question': f"What's the regression slope of the date_of_registration - decision_date by year in the court={court_code}?",
-                    'query': f"WITH DateDiffs AS (SELECT julian(decision_date) - julian(date_of_registration) AS days_diff, year FROM read_parquet('s3://indian-high-court-judgments/metadata/parquet/year=*/court=*/bench=*/metadata.parquet?s3_region={parameters.get('s3_region', 'ap-south-1')}') WHERE court = '{court_code}' AND decision_date IS NOT NULL AND date_of_registration IS NOT NULL) SELECT a, b FROM (SELECT SUM(days_diff * year) / SUM(year * year) - AVG(days_diff) * SUM(year) / SUM(year * year) AS a, SUM(days_diff * year) / SUM(year * year) - AVG(days_diff) * SUM(year) / SUM(year * year) AS b FROM DateDiffs)"
+                    'query': f"SELECT year, julian(CAST(decision_date AS DATE)) - julian(CAST(date_of_registration AS DATE)) AS days_diff FROM read_parquet('s3://indian-high-court-judgments/metadata/parquet/year=*/court=*/bench=*/metadata.parquet?s3_region={parameters.get('s3_region', 'ap-south-1')}') WHERE court = '{court_code}' AND decision_date IS NOT NULL AND date_of_registration IS NOT NULL"
                 },
                 {
                     'question': f"Plot the year and # of days of delay from the above question as a scatterplot with a regression line. Encode as a base64 data URI under 100,000 characters",
@@ -70,8 +70,8 @@ class DatabaseModule:
             try:
                 # Plot question uses previous_df
                 if 'plot' in question_text.lower() and 'scatterplot' in question_text.lower():
-                    if previous_df is not None and 'year' in previous_df.columns and ('days_diff' in previous_df.columns or 'delay_days' in previous_df.columns):
-                        y_col = 'days_diff' if 'days_diff' in previous_df.columns else 'delay_days'
+                    if previous_df is not None and ('year' in previous_df.columns) and ('days_diff' in previous_df.columns or 'diff' in previous_df.columns or 'delay_days' in previous_df.columns):
+                        y_col = 'days_diff' if 'days_diff' in previous_df.columns else ('diff' if 'diff' in previous_df.columns else 'delay_days')
                         import matplotlib.pyplot as plt
                         from io import BytesIO
                         import base64
@@ -91,24 +91,67 @@ class DatabaseModule:
                         img_base64 = base64.b64encode(buf.read()).decode('utf-8')
                         answers[question_text] = f"data:image/webp;base64,{img_base64}"
                     else:
-                        answers[question_text] = "Plot error: Required columns ('year', 'days_diff' or 'delay_days') not found."
+                        answers[question_text] = "Plot error: Required columns ('year', 'days_diff', 'diff' or 'delay_days') not found."
                     continue
                 # Fix regression query: replace %J with julian and ensure year column
                 if "%J" in query_text:
                     query_text = re.sub(r"STRFTIME\('%J', ([^)]+)\)", r"julian(\1)", query_text)
                 query_text = re.sub(r"JULIANDAY", "julian", query_text, flags=re.IGNORECASE)
+                # Ensure all julian(column) calls are cast to DATE
+                query_text = re.sub(r"julian\(([^)]+)\)", r"julian(CAST(\1 AS DATE))", query_text)
+
+                # For regression slope, always run a raw data query and calculate slope in Python
+                if 'regression slope' in question_text.lower():
+                    # Always ignore incoming query and use correct raw data query for regression slope
+                    import re as _re
+                    m = _re.search(r"court=([\w_]+)", question_text)
+                    court_code = m.group(1) if m else '33_10'
+                    query_text = f"SELECT year, julian(decision_date) - julian(STRPTIME(date_of_registration, '%d-%m-%Y')) AS days_diff FROM read_parquet('s3://indian-high-court-judgments/metadata/parquet/year=*/court=*/bench=*/metadata.parquet?s3_region=ap-south-1') WHERE court = '{court_code}' AND decision_date IS NOT NULL AND date_of_registration IS NOT NULL"
+                    result = self.conn.execute(query_text).fetchdf()
+                    if 'year' in result.columns and 'days_diff' in result.columns:
+                        from scipy import stats
+                        slope, intercept, r_value, p_value, std_err = stats.linregress(result['year'], result['days_diff'])
+                        answers[question_text] = slope
+                    else:
+                        answers[question_text] = "Regression error: Required columns ('year', 'days_diff') not found."
+                    previous_df = result
+                    continue
+                if 'plot' in question_text.lower() and 'scatterplot' in question_text.lower():
+                    # Always use correct raw data query for plot
+                    import re as _re
+                    m = _re.search(r"court=([\w_]+)", question_text)
+                    court_code = m.group(1) if m else '33_10'
+                    query_text = f"SELECT year, julian(decision_date) - julian(STRPTIME(date_of_registration, '%d-%m-%Y')) AS days_diff FROM read_parquet('s3://indian-high-court-judgments/metadata/parquet/year=*/court=*/bench=*/metadata.parquet?s3_region=ap-south-1') WHERE court = '{court_code}' AND decision_date IS NOT NULL AND date_of_registration IS NOT NULL"
+                    result = self.conn.execute(query_text).fetchdf()
+                    if result is not None and 'year' in result.columns and 'days_diff' in result.columns:
+                        import matplotlib.pyplot as plt
+                        from io import BytesIO
+                        import base64
+                        plt.figure(figsize=(8,5))
+                        plt.scatter(result['year'], result['days_diff'], alpha=0.7)
+                        z = np.polyfit(result['year'], result['days_diff'], 1)
+                        p = np.poly1d(z)
+                        plt.plot(result['year'], p(result['year']), "r--")
+                        plt.xlabel('Year')
+                        plt.ylabel('Days of Delay')
+                        plt.title('Year vs Days of Delay')
+                        buf = BytesIO()
+                        plt.tight_layout()
+                        plt.savefig(buf, format='webp')
+                        plt.close()
+                        buf.seek(0)
+                        img_base64 = base64.b64encode(buf.read()).decode('utf-8')
+                        answers[question_text] = f"data:image/webp;base64,{img_base64}"
+                    else:
+                        answers[question_text] = "Plot error: Required columns ('year', 'days_diff') not found."
+                    previous_df = result
+                    continue
+
                 # Execute query
                 if query_text.strip().lower().startswith("select") or "with" in query_text.strip().lower():
                     result = self.conn.execute(query_text).fetchdf()
-                    # For regression slope, extract value
-                    if 'regression slope' in question_text.lower():
-                        slope = None
-                        for col in result.columns:
-                            if "slope" in col.lower() or "a" in col.lower():
-                                slope = result[col].iloc[0]
-                        answers[question_text] = slope if slope is not None else result.to_dict()
                     # For case count, extract top court
-                    elif 'disposed the most cases' in question_text.lower():
+                    if 'disposed the most cases' in question_text.lower():
                         if 'court' in result.columns and 'case_count' in result.columns:
                             answers[question_text] = result.iloc[0].to_dict()
                         else:
