@@ -20,6 +20,7 @@ share/python-wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+data_analyst_env/
 MANIFEST
 
 # PyInstaller
